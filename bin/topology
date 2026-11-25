@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd -- "$root"
+action=${1:-}
+project=${2:-}
+if [[ ! $project =~ ^ev133-[a-z0-9][a-z0-9-]{0,29}$ ]]; then
+    echo "usage: bash bin/topology {up|verify|status|logs|down} ev133-<run-id>" >&2
+    exit 2
+fi
+case "$action" in
+    up|verify|status|logs|down) ;;
+    *) echo "unknown topology action: $action" >&2; exit 2 ;;
+esac
+export EV_STATE="$root/.epochvalve/$project"
+export EV_LOCAL_IMAGE="epochvalve-local:$project"
+export EV_LOCAL_UID EV_LOCAL_GID
+EV_LOCAL_UID=$(id -u)
+EV_LOCAL_GID=$(id -g)
+
+compose() {
+    docker compose -f "$root/compose.yaml" --project-name "$project" "$@"
+}
+
+assert_owner() {
+    [[ -f "$EV_STATE/owner" && $(cat -- "$EV_STATE/owner") == "$root" ]] || {
+        echo "topology has no ownership marker for this checkout" >&2
+        exit 2
+    }
+}
+
+prepare() {
+    local existing
+    existing=$(docker ps -aq --filter "label=com.docker.compose.project=$project")
+    existing+=$(docker network ls -q --filter "label=com.docker.compose.project=$project")
+    existing+=$(docker volume ls -q --filter "label=com.docker.compose.project=$project")
+    if [[ -n $existing ]]; then
+        echo "topology already exists: $project; choose a new isolated project" >&2
+        return 2
+    fi
+    umask 077
+    mkdir -p -- "$root/.epochvalve"
+    mkdir -- "$EV_STATE"
+    printf '%s\n' "$root" > "$EV_STATE/owner"
+    mkdir -- "$EV_STATE/secrets" "$EV_STATE/coordinator"
+    for component in primary target broker; do
+        od -An -v -N24 -tx1 /dev/urandom | tr -d ' \n' > "$EV_STATE/secrets/$component"
+        chmod 0444 "$EV_STATE/secrets/$component"
+    done
+}
+
+boot() {
+    prepare
+    compose --profile setup build initialize
+    compose up --detach --wait --wait-timeout 130 primary target broker
+    compose --profile setup run --rm -T --no-deps initialize
+    compose up -d --no-deps gateway publisher
+}
+
+physical_checks() {
+    local primary_sql target_sql source target
+    primary_sql="SELECT concat_ws(':',count(*),count(DISTINCT event_id),
+        count(*) FILTER (WHERE tenant='synthetic' AND source='shared' AND sequence=9),
+        (SELECT concat(epoch,'/',sequence) FROM accepted_heads WHERE tenant='synthetic' AND source='shared'))
+        FROM legacy_frames"
+    target_sql="SELECT concat_ws(':',count(*),count(DISTINCT event_id),
+        count(*) FILTER (WHERE tenant='synthetic' AND source='shared' AND sequence=9),
+        (SELECT concat(epoch,'/',sequence) FROM projected_heads WHERE tenant='synthetic' AND source='shared'))
+        FROM projected_frames"
+    source=$(compose exec -T primary psql -X -Aqt -v ON_ERROR_STOP=1 -U valve -d valve -c "$primary_sql")
+    target=$(compose exec -T target psql -X -Aqt -v ON_ERROR_STOP=1 -U valve -d valve -c "$target_sql")
+    printf 'physical legacy=%s target=%s\n' "$source" "$target"
+    [[ $source == "$target" && $source =~ ^([1-9][0-9]*):([1-9][0-9]*):2:2/9$ ]]
+    [[ ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]]
+}
+
+verify() {
+    boot
+    local w1 w2 controller running deadline
+    compose --profile validation run --rm -T writer python /checks/scenario.py writer a \
+        > "$EV_STATE/writer-a.log" 2>&1 &
+    w1=$!
+    compose --profile validation run --rm -T writer python /checks/scenario.py writer b \
+        > "$EV_STATE/writer-b.log" 2>&1 &
+    w2=$!
+    compose --profile validation run --rm -T verifier \
+        > "$EV_STATE/controller.log" 2>&1 &
+    controller=$!
+    deadline=$((SECONDS + 150))
+    while [[ ! -f "$EV_STATE/coordinator/resume-consumer" ]]; do
+        if ! kill -0 "$controller" 2>/dev/null || (( SECONDS >= deadline )); then
+            touch "$EV_STATE/coordinator/abort"
+            cat -- "$EV_STATE/controller.log" >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+    local queues
+    deadline=$((SECONDS + 30))
+    while :; do
+        queues=$(compose exec -T publisher /usr/local/bin/epochvalve queues 2>/dev/null || true)
+        if [[ $queues =~ \"messages\":[1-9] ]]; then
+            printf 'RabbitMQ durable backlog before consumer start: %s\n' "$queues"
+            break
+        fi
+        if ! kill -0 "$controller" 2>/dev/null || (( SECONDS >= deadline )); then
+            touch "$EV_STATE/coordinator/abort"
+            echo "no observable broker backlog" >&2
+            return 1
+        fi
+        sleep 0.3
+    done
+    if ! compose up -d --no-deps consumer; then
+        touch "$EV_STATE/coordinator/abort"
+        return 1
+    fi
+    running=0
+    if ! wait "$controller"; then
+        running=1
+        touch "$EV_STATE/coordinator/abort"
+    fi
+    wait "$w1" || running=1
+    wait "$w2" || running=1
+    cat -- "$EV_STATE/controller.log" "$EV_STATE/writer-a.log" "$EV_STATE/writer-b.log"
+    [[ $running == 0 ]]
+    physical_checks
+}
+
+case "$action" in
+    up)
+        boot
+        compose up -d --no-deps consumer
+        ;;
+    verify) verify ;;
+    status)
+        assert_owner
+        compose --profile validation --profile setup ps --all
+        compose exec -T gateway /usr/local/bin/epochvalve status --gateway http://127.0.0.1:8080
+        compose exec -T publisher /usr/local/bin/epochvalve queues
+        ;;
+    logs)
+        assert_owner
+        compose logs --no-color
+        ;;
+    down)
+        assert_owner
+        compose --profile validation --profile setup down --volumes --remove-orphans
+        ;;
+esac

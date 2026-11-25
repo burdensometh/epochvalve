@@ -1,0 +1,151 @@
+x-primary-env: &primary-env
+  EV_PRIMARY_HOST: primary
+  EV_PRIMARY_PASSWORD_FILE: /run/secrets/primary
+x-target-env: &target-env
+  EV_TARGET_HOST: target
+  EV_TARGET_PASSWORD_FILE: /run/secrets/target
+x-broker-env: &broker-env
+  EV_BROKER_HOST: broker
+  EV_BROKER_PASSWORD_FILE: /run/secrets/broker
+  EV_TOPOLOGY: epochvalve
+  EV_PARTITIONS: "4"
+x-postgres: &postgres
+  image: postgres:16.8-bookworm
+  command: ["postgres", "-c", "max_connections=72", "-c", "shared_buffers=32MB"]
+  cpus: 0.5
+  mem_limit: 256m
+  shm_size: 64m
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U valve -d valve -h 127.0.0.1"]
+    interval: 2s
+    timeout: 2s
+    retries: 40
+  networks: [storage]
+x-runtime: &runtime
+  image: ${EV_LOCAL_IMAGE:?use bin/topology}
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 0.35
+  mem_limit: 128m
+  networks: [storage]
+  stop_grace_period: 12s
+x-driver: &driver
+  image: python:3.12.9-alpine3.21
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 0.3
+  mem_limit: 96m
+  user: "${EV_LOCAL_UID:?use bin/topology}:${EV_LOCAL_GID:?use bin/topology}"
+  volumes:
+    - ./verify:/checks:ro
+    - ${EV_STATE:?use bin/topology}/coordinator:/coord
+  environment:
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    EV_VERIFY_URL: http://gateway:8080
+  profiles: [validation]
+  networks: [storage]
+
+services:
+  primary:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: valve
+      POSTGRES_DB: valve
+      POSTGRES_PASSWORD_FILE: /run/secrets/primary
+    secrets: [primary]
+    volumes: [primary-data:/var/lib/postgresql/data]
+
+  target:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: valve
+      POSTGRES_DB: valve
+      POSTGRES_PASSWORD_FILE: /run/secrets/target
+    secrets: [target]
+    volumes: [target-data:/var/lib/postgresql/data]
+
+  broker:
+    image: rabbitmq:4.0.7-alpine
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        export RABBITMQ_DEFAULT_PASS="$$(cat /run/secrets/broker)"
+        exec docker-entrypoint.sh rabbitmq-server
+    environment:
+      RABBITMQ_DEFAULT_USER: valve
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2 +A 2"
+    secrets: [broker]
+    volumes: [broker-data:/var/lib/rabbitmq]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+    cpus: 0.75
+    mem_limit: 420m
+    networks: [storage]
+
+  initialize:
+    <<: *runtime
+    profiles: [setup]
+    build:
+      context: .
+    command: [init]
+    environment:
+      <<: [*primary-env, *target-env, *broker-env]
+    secrets: [primary, target, broker]
+
+  gateway:
+    <<: *runtime
+    command: [gateway]
+    environment:
+      <<: [*primary-env, *target-env]
+    secrets: [primary, target]
+    networks: [storage, access]
+
+  publisher:
+    <<: *runtime
+    command: [publisher]
+    environment:
+      <<: [*primary-env, *broker-env]
+    secrets: [primary, broker]
+
+  consumer:
+    <<: *runtime
+    command: [consumer]
+    environment:
+      <<: [*primary-env, *target-env, *broker-env]
+    secrets: [primary, target, broker]
+
+  verifier:
+    <<: *driver
+    command: ["python", "/checks/scenario.py", "controller"]
+
+  writer:
+    <<: *driver
+    command: ["python", "/checks/scenario.py", "writer", "a"]
+
+networks:
+  storage:
+    internal: true
+  access:
+    internal: true
+
+volumes:
+  primary-data:
+  target-data:
+  broker-data:
+
+secrets:
+  primary:
+    file: ${EV_STATE:?use bin/topology}/secrets/primary
+  target:
+    file: ${EV_STATE:?use bin/topology}/secrets/target
+  broker:
+    file: ${EV_STATE:?use bin/topology}/secrets/broker

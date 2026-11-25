@@ -1,0 +1,2 @@
+{"tenant":"demo","source":"meter-01","boot":"boot-one","previous_epoch":0,"agent":"agent-a"}
+{"tenant":"demo","source":"meter-01","boot":"boot-two","previous_epoch":1,"agent":"agent-a"}
