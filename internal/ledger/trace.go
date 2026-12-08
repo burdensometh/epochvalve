@@ -13,6 +13,7 @@ type TransportTrace struct {
 	Reference
 	Epoch             int64      `json:"epoch"`
 	Sequence          int64      `json:"sequence"`
+	AuthorityDigest   string     `json:"authority_digest"`
 	AcceptedAt        time.Time  `json:"accepted_at"`
 	RouteRevision     int64      `json:"route_revision"`
 	OutboxState       string     `json:"outbox_state"`
@@ -20,6 +21,7 @@ type TransportTrace struct {
 	PublishRecordedAt *time.Time `json:"publish_recorded_at,omitempty"`
 	LastOutboxError   *string    `json:"last_outbox_error,omitempty"`
 	TargetEventID     *string    `json:"target_event_id,omitempty"`
+	TargetDigest      *string    `json:"target_digest,omitempty"`
 	TargetProjectedAt *time.Time `json:"target_projected_at,omitempty"`
 	ReceiptEventID    *string    `json:"receipt_event_id,omitempty"`
 	TargetProcessedAt *time.Time `json:"target_processed_at,omitempty"`
@@ -41,12 +43,12 @@ func Trace(ctx context.Context, primary *Primary, target *Target, commit int64) 
 func (p *Primary) traceCommit(ctx context.Context, commit int64) (TransportTrace, error) {
 	var trace TransportTrace
 	err := p.pool.QueryRow(ctx, `
-		SELECT a.commit_no,a.event_id,a.epoch,a.sequence,a.accepted_at,a.route_revision,
+		SELECT a.commit_no,a.event_id,a.epoch,a.sequence,a.digest,a.accepted_at,a.route_revision,
 			coalesce(o.state,'missing'),coalesce(o.attempts,0),o.published_at,o.last_error
 		FROM admissions a LEFT JOIN publish_outbox o USING (commit_no)
 		WHERE a.commit_no=$1`, commit).Scan(&trace.Commit, &trace.EventID, &trace.Epoch, &trace.Sequence,
-		&trace.AcceptedAt, &trace.RouteRevision, &trace.OutboxState, &trace.OutboxAttempts,
-		&trace.PublishRecordedAt, &trace.LastOutboxError)
+		&trace.AuthorityDigest, &trace.AcceptedAt, &trace.RouteRevision, &trace.OutboxState,
+		&trace.OutboxAttempts, &trace.PublishRecordedAt, &trace.LastOutboxError)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TransportTrace{}, ErrEventMissing
 	}
@@ -58,11 +60,12 @@ func (p *Primary) traceCommit(ctx context.Context, commit int64) (TransportTrace
 
 func (t *Target) attachTrace(ctx context.Context, trace *TransportTrace) error {
 	err := t.pool.QueryRow(ctx, `
-		SELECT p.event_id,p.projected_at,r.event_id,r.committed_at
+		SELECT p.event_id,p.digest,p.projected_at,r.event_id,r.committed_at
 		FROM (VALUES($1::bigint)) AS wanted(commit_no)
 		LEFT JOIN projected_frames p USING (commit_no)
 		LEFT JOIN projection_receipts r ON r.commit_no=wanted.commit_no`, trace.Commit).
-		Scan(&trace.TargetEventID, &trace.TargetProjectedAt, &trace.ReceiptEventID, &trace.TargetProcessedAt)
+		Scan(&trace.TargetEventID, &trace.TargetDigest, &trace.TargetProjectedAt,
+			&trace.ReceiptEventID, &trace.TargetProcessedAt)
 	if err != nil {
 		return fmt.Errorf("observe projection commit: %w", err)
 	}
@@ -75,6 +78,8 @@ func traceState(trace TransportTrace) string {
 		return "receipt_identity_conflict"
 	case trace.TargetEventID != nil && *trace.TargetEventID != trace.EventID:
 		return "projection_identity_conflict"
+	case trace.TargetDigest != nil && *trace.TargetDigest != trace.AuthorityDigest:
+		return "projection_content_conflict"
 	case trace.TargetEventID != nil && trace.ReceiptEventID != nil:
 		return "projected"
 	case trace.TargetEventID != nil:

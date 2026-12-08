@@ -196,42 +196,99 @@ func (s *Service) Coverage(ctx context.Context, through int64) (Coverage, error)
 	if through > limit {
 		return Coverage{}, fmt.Errorf("%w: fence exceeds acceptance watermark", identity.ErrInvalid)
 	}
-	report := Coverage{Fence: through, FirstFailures: []int64{}}
+	report := Coverage{Fence: through, FirstFailures: []int64{}, Failures: []CoverageFailure{}}
 	const window int64 = 512
 	for report.CheckedThrough < through {
 		edge := report.CheckedThrough + min(window, through-report.CheckedThrough)
-		primary, err := s.primary.References(ctx, report.CheckedThrough, edge)
+		primary, err := s.primary.EvidenceRange(ctx, report.CheckedThrough, edge)
 		if err != nil {
 			return Coverage{}, err
 		}
 		if int64(len(primary)) != edge-report.CheckedThrough {
 			return Coverage{}, errors.New("authority contains a gap inside its committed prefix")
 		}
-		target, err := s.target.ReceiptRange(ctx, report.CheckedThrough, edge)
+		receiptRefs, err := s.target.ReceiptRange(ctx, report.CheckedThrough, edge)
 		if err != nil {
 			return Coverage{}, err
 		}
-		compareReceipts(&report, primary, target)
+		frames, err := s.target.FrameEvidenceRange(ctx, report.CheckedThrough, edge)
+		if err != nil {
+			return Coverage{}, err
+		}
+		compareCoverage(&report, primary, receiptEvidence(receiptRefs), frames)
 		report.CheckedThrough = edge
 	}
 	return report, nil
 }
 
-func compareReceipts(report *Coverage, expected, actual []ledger.Reference) {
-	pos := 0
-	for _, ref := range expected {
-		for pos < len(actual) && actual[pos].Commit < ref.Commit {
-			pos++
+// receiptEvidence adapts receipt references to the evidence shape: a receipt
+// only attests identity, so its digest slot stays empty.
+func receiptEvidence(refs []ledger.Reference) []ledger.Evidence {
+	receipts := make([]ledger.Evidence, 0, len(refs))
+	for _, ref := range refs {
+		receipts = append(receipts, ledger.Evidence{Reference: ref})
+	}
+	return receipts
+}
+
+// compareCoverage audits one frozen window against the target. The target
+// receipt proves the commit was processed; when both the receipt and the
+// projected frame carry the same key as the authority, the frame digest must
+// also match the authority digest. A present key and receipt with different
+// content is reported as a content mismatch rather than counted as caught up.
+// The traversal mirrors the authority order and tolerates target rows ahead
+// of the window without letting them influence the result.
+func compareCoverage(report *Coverage, expected []ledger.Evidence, receipts, frames []ledger.Evidence) {
+	receiptPos, framePos := 0, 0
+	for _, authority := range expected {
+		for receiptPos < len(receipts) && receipts[receiptPos].Commit < authority.Commit {
+			receiptPos++
 		}
+		for framePos < len(frames) && frames[framePos].Commit < authority.Commit {
+			framePos++
+		}
+		var receipt *ledger.Evidence
+		if receiptPos < len(receipts) && receipts[receiptPos].Commit == authority.Commit {
+			receipt = &receipts[receiptPos]
+		}
+		var frame *ledger.Evidence
+		if framePos < len(frames) && frames[framePos].Commit == authority.Commit {
+			frame = &frames[framePos]
+		}
+		failure := CoverageFailure{Commit: authority.Commit, EventID: authority.EventID,
+			ExpectedID: authority.EventID, ExpectedDigest: authority.Digest}
 		switch {
-		case pos == len(actual) || actual[pos].Commit > ref.Commit:
+		case receipt == nil:
 			report.Missing++
-			report.logFailure(ref.Commit)
-		case actual[pos].EventID != ref.EventID:
+			failure.Kind = FailureMissing
+			report.logFailure(failure)
+		case receipt.EventID != authority.EventID:
 			report.WrongIdentity++
-			report.logFailure(ref.Commit)
+			failure.Kind = FailureWrongIdentity
+			failure.ActualID = receipt.EventID
+			report.logFailure(failure)
 		default:
-			report.Matched++
+			if frame != nil {
+				failure.ActualID = frame.EventID
+				failure.ActualDigest = frame.Digest
+			}
+			if frame == nil {
+				// A receipt without its projected row cannot be proven equal in
+				// content; the range reconciler reports this independently.
+				report.Missing++
+				failure.Kind = FailureMissing
+				report.logFailure(failure)
+			} else if frame.EventID != authority.EventID {
+				report.WrongIdentity++
+				failure.Kind = FailureWrongIdentity
+				report.logFailure(failure)
+			} else if frame.Digest != authority.Digest {
+				report.ContentMismatch++
+				failure.Kind = FailureContentMismatch
+				report.logFailure(failure)
+			} else {
+				report.Matched++
+			}
 		}
 	}
 }

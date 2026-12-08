@@ -87,23 +87,50 @@ type Revision struct {
 	AppliedAt time.Time `json:"applied_at"`
 }
 
+const (
+	FailureMissing         = "missing"
+	FailureWrongIdentity   = "wrong_identity"
+	FailureContentMismatch = "content_mismatch"
+)
+
+// CoverageFailure carries the evidence needed to locate one incomplete target
+// commit back to the original authority acceptance: its commit and event key,
+// plus the digests observed on both physical layouts.
+type CoverageFailure struct {
+	Commit         int64  `json:"commit"`
+	Kind           string `json:"kind"`
+	EventID        string `json:"event_id"`
+	ExpectedID     string `json:"expected_id,omitempty"`
+	ActualID       string `json:"actual_id,omitempty"`
+	ExpectedDigest string `json:"expected_digest,omitempty"`
+	ActualDigest   string `json:"actual_digest,omitempty"`
+}
+
 type Coverage struct {
-	Fence          int64   `json:"fence"`
-	CheckedThrough int64   `json:"checked_through"`
-	Matched        int64   `json:"matched"`
-	Missing        int64   `json:"missing"`
-	WrongIdentity  int64   `json:"wrong_identity"`
-	FirstFailures  []int64 `json:"first_failures"`
+	Fence           int64             `json:"fence"`
+	CheckedThrough  int64             `json:"checked_through"`
+	Matched         int64             `json:"matched"`
+	Missing         int64             `json:"missing"`
+	WrongIdentity   int64             `json:"wrong_identity"`
+	ContentMismatch int64             `json:"content_mismatch"`
+	FirstFailures   []int64           `json:"first_failures"`
+	Failures        []CoverageFailure `json:"failures"`
 }
 
 func (c Coverage) Complete() bool {
 	return c.CheckedThrough == c.Fence && c.Missing == 0 && c.WrongIdentity == 0 &&
-		c.Matched == c.Fence
+		c.ContentMismatch == 0 && c.Matched == c.Fence
 }
 
-func (c *Coverage) logFailure(commit int64) {
-	if len(c.FirstFailures) < 20 {
-		c.FirstFailures = append(c.FirstFailures, commit)
+const maxCoverageFailures = 20
+
+func (c *Coverage) logFailure(failure CoverageFailure) {
+	c.FirstFailures = append(c.FirstFailures, failure.Commit)
+	if len(c.FirstFailures) > maxCoverageFailures {
+		c.FirstFailures = c.FirstFailures[:maxCoverageFailures]
+	}
+	if len(c.Failures) < maxCoverageFailures {
+		c.Failures = append(c.Failures, failure)
 	}
 }
 
@@ -112,8 +139,8 @@ type CoverageError struct {
 }
 
 func (e *CoverageError) Error() string {
-	return fmt.Sprintf("%s %d (missing %d, mismatched %d)", ErrNotCaughtUp,
-		e.Result.Fence, e.Result.Missing, e.Result.WrongIdentity)
+	return fmt.Sprintf("%s %d (missing %d, mismatched %d, wrong content %d)", ErrNotCaughtUp,
+		e.Result.Fence, e.Result.Missing, e.Result.WrongIdentity, e.Result.ContentMismatch)
 }
 
 func (e *CoverageError) Unwrap() error {

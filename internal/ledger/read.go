@@ -213,6 +213,64 @@ func (p *Primary) References(ctx context.Context, after, through int64) ([]Refer
 	return readReferences(rows)
 }
 
+// Evidence is a stored event reference together with the digest of its
+// canonical sample. It lets a coverage check prove that the target stores the
+// same content as the authority, not merely the same key and receipt.
+type Evidence struct {
+	Reference
+	Digest string `json:"digest"`
+}
+
+func validWindow(after, through int64) bool {
+	return after >= 0 && through >= after && through-after <= 4096
+}
+
+// EvidenceRange returns the authority's accepted events with their content
+// digests for the half-open window (after, through].
+func (p *Primary) EvidenceRange(ctx context.Context, after, through int64) ([]Evidence, error) {
+	if !validWindow(after, through) {
+		return nil, fmt.Errorf("%w: invalid authority window", identity.ErrInvalid)
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT commit_no,event_id,digest FROM admissions
+		WHERE commit_no>$1 AND commit_no<=$2 ORDER BY commit_no`, after, through)
+	if err != nil {
+		return nil, fmt.Errorf("open authority evidence window: %w", err)
+	}
+	defer rows.Close()
+	return readEvidence(rows)
+}
+
+// FrameEvidenceRange returns the target's projected frames with their content
+// digests for the half-open window (after, through]. Rows whose receipt is
+// missing are still returned so content can be checked independently of the
+// receipt bookkeeping.
+func (t *Target) FrameEvidenceRange(ctx context.Context, after, through int64) ([]Evidence, error) {
+	if !validWindow(after, through) {
+		return nil, fmt.Errorf("%w: invalid target window", identity.ErrInvalid)
+	}
+	rows, err := t.pool.Query(ctx, `
+		SELECT commit_no,event_id,digest FROM projected_frames
+		WHERE commit_no>$1 AND commit_no<=$2 ORDER BY commit_no`, after, through)
+	if err != nil {
+		return nil, fmt.Errorf("open target evidence window: %w", err)
+	}
+	defer rows.Close()
+	return readEvidence(rows)
+}
+
+func readEvidence(rows pgx.Rows) ([]Evidence, error) {
+	result := make([]Evidence, 0)
+	for rows.Next() {
+		var entry Evidence
+		if err := rows.Scan(&entry.Commit, &entry.EventID, &entry.Digest); err != nil {
+			return nil, err
+		}
+		result = append(result, entry)
+	}
+	return result, rows.Err()
+}
+
 func readReferences(rows pgx.Rows) ([]Reference, error) {
 	result := make([]Reference, 0)
 	for rows.Next() {
