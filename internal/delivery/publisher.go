@@ -86,7 +86,10 @@ func (p Publisher) publishBatch(ctx context.Context, session confirmChannel, job
 }
 
 func (p Publisher) publishOne(ctx context.Context, session confirmChannel, job ledger.Lease) error {
-	msg, err := newMessage(job.Reference)
+	if !fingerprintPtn.MatchString(job.Digest) {
+		return fmt.Errorf("commit %d cannot be published without a valid content fingerprint", job.Commit)
+	}
+	msg, err := NewFingerprintMessage(job.Reference, job.Digest)
 	if err != nil {
 		return err
 	}

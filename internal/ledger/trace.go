@@ -11,19 +11,21 @@ import (
 
 type TransportTrace struct {
 	Reference
-	Epoch             int64      `json:"epoch"`
-	Sequence          int64      `json:"sequence"`
-	AcceptedAt        time.Time  `json:"accepted_at"`
-	RouteRevision     int64      `json:"route_revision"`
-	OutboxState       string     `json:"outbox_state"`
-	OutboxAttempts    int        `json:"outbox_attempts"`
-	PublishRecordedAt *time.Time `json:"publish_recorded_at,omitempty"`
-	LastOutboxError   *string    `json:"last_outbox_error,omitempty"`
-	TargetEventID     *string    `json:"target_event_id,omitempty"`
-	TargetProjectedAt *time.Time `json:"target_projected_at,omitempty"`
-	ReceiptEventID    *string    `json:"receipt_event_id,omitempty"`
-	TargetProcessedAt *time.Time `json:"target_processed_at,omitempty"`
-	State             string     `json:"state"`
+	Epoch              int64      `json:"epoch"`
+	Sequence           int64      `json:"sequence"`
+	AcceptedAt         time.Time  `json:"accepted_at"`
+	RouteRevision      int64      `json:"route_revision"`
+	OutboxState        string     `json:"outbox_state"`
+	OutboxAttempts     int        `json:"outbox_attempts"`
+	PublishRecordedAt  *time.Time `json:"publish_recorded_at,omitempty"`
+	LastOutboxError    *string    `json:"last_outbox_error,omitempty"`
+	TargetEventID      *string    `json:"target_event_id,omitempty"`
+	TargetProjectedAt  *time.Time `json:"target_projected_at,omitempty"`
+	ReceiptEventID     *string    `json:"receipt_event_id,omitempty"`
+	ReceiptFingerprint *string    `json:"receipt_content_fingerprint,omitempty"`
+	ConfirmationMode   string     `json:"confirmation_mode,omitempty"`
+	TargetProcessedAt  *time.Time `json:"target_processed_at,omitempty"`
+	State              string     `json:"state"`
 }
 
 func Trace(ctx context.Context, primary *Primary, target *Target, commit int64) (TransportTrace, error) {
@@ -58,13 +60,21 @@ func (p *Primary) traceCommit(ctx context.Context, commit int64) (TransportTrace
 
 func (t *Target) attachTrace(ctx context.Context, trace *TransportTrace) error {
 	err := t.pool.QueryRow(ctx, `
-		SELECT p.event_id,p.projected_at,r.event_id,r.committed_at
+		SELECT p.event_id,p.projected_at,r.event_id,r.committed_at,r.content_fingerprint
 		FROM (VALUES($1::bigint)) AS wanted(commit_no)
 		LEFT JOIN projected_frames p USING (commit_no)
 		LEFT JOIN projection_receipts r ON r.commit_no=wanted.commit_no`, trace.Commit).
-		Scan(&trace.TargetEventID, &trace.TargetProjectedAt, &trace.ReceiptEventID, &trace.TargetProcessedAt)
+		Scan(&trace.TargetEventID, &trace.TargetProjectedAt, &trace.ReceiptEventID,
+			&trace.TargetProcessedAt, &trace.ReceiptFingerprint)
 	if err != nil {
 		return fmt.Errorf("observe projection commit: %w", err)
+	}
+	if trace.ReceiptEventID != nil {
+		if trace.ReceiptFingerprint != nil {
+			trace.ConfirmationMode = FingerprintConfirmed
+		} else {
+			trace.ConfirmationMode = ReferenceConfirmed
+		}
 	}
 	return nil
 }

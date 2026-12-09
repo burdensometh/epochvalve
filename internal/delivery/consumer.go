@@ -86,26 +86,33 @@ func (c Consumer) consumePartition(ctx context.Context, conn *amqp.Connection, p
 }
 
 func (c Consumer) handle(ctx context.Context, partition int, msg amqp.Delivery) error {
-	ref, err := decodeMessage(msg, c.Config, partition)
+	envelope, err := decodeMessage(msg, c.Config, partition)
 	if err != nil {
-		return c.reject(ctx, msg, err.Error())
+		return c.reject(ctx, msg, nil, err.Error())
 	}
+	ref := envelope.Reference
 
 	operation, stop := context.WithTimeout(ctx, c.Config.OperationTimeout)
 	defer stop()
 	event, err := c.Primary.Event(operation, ref.Commit)
 	if errors.Is(err, ledger.ErrEventMissing) {
-		return c.reject(ctx, msg, "acceptance reference is absent")
+		return c.reject(ctx, msg, &ref.Commit, "acceptance reference is absent")
 	}
 	if err != nil {
 		return c.retry(ctx, msg, err)
 	}
 	if event.Reference != ref {
-		return c.reject(ctx, msg, "acceptance identity mismatches stored commit")
+		return c.reject(ctx, msg, &ref.Commit, "acceptance identity mismatches stored commit")
 	}
-	_, err = c.Target.Project(operation, event)
+	// A fingerprint-bearing message proves the received content, not just the
+	// acceptance reference. A mismatch is a permanent quarantine decision: the
+	// message is acknowledged so later legitimate deliveries keep flowing.
+	if reason, mismatch := fingerprintMismatchReason(envelope, event); mismatch {
+		return c.reject(ctx, msg, &ref.Commit, reason)
+	}
+	_, err = c.Target.Project(operation, event, envelope.Fingerprint)
 	if errors.Is(err, ledger.ErrProjectionConflict) || errors.Is(err, identity.ErrInvalid) {
-		return c.reject(ctx, msg, err.Error())
+		return c.reject(ctx, msg, &ref.Commit, err.Error())
 	}
 	if err != nil {
 		return c.retry(ctx, msg, err)
@@ -130,11 +137,12 @@ func boundedText(value string, maxBytes int) string {
 	return ""
 }
 
-func (c Consumer) reject(ctx context.Context, msg amqp.Delivery, reason string) error {
+func (c Consumer) reject(ctx context.Context, msg amqp.Delivery, commit *int64, reason string) error {
 	operation, cancel := context.WithTimeout(ctx, c.Config.OperationTimeout)
 	defer cancel()
 	fingerprint := ledger.RawDigest(msg.Body)
-	err := c.Target.RecordRejection(operation, fingerprint, boundedText(msg.MessageId, 250), boundedText(reason, 500))
+	err := c.Target.RecordRejection(operation, fingerprint, boundedText(msg.MessageId, 250),
+		boundedText(reason, 500), commit)
 	if err != nil {
 		return c.retry(ctx, msg, err)
 	}

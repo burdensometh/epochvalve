@@ -25,9 +25,17 @@ type Projection struct {
 	CommittedAt    time.Time `json:"committed_at"`
 }
 
-func (t *Target) Project(ctx context.Context, event Event) (Projection, error) {
+// Project applies an accepted event. verifiedFingerprint carries the digest
+// from a fingerprint-bearing envelope that was checked against the authority
+// before projection; an empty string means the delivery only proved the
+// acceptance reference (legacy envelope).
+func (t *Target) Project(ctx context.Context, event Event, verifiedFingerprint string) (Projection, error) {
 	if err := event.Validate(); err != nil {
 		return Projection{}, err
+	}
+	if verifiedFingerprint != "" && verifiedFingerprint != event.Digest {
+		return Projection{}, fmt.Errorf("%w: verified fingerprint does not describe the accepted event",
+			ErrProjectionConflict)
 	}
 	payload, _, err := event.Body.Encode()
 	if err != nil {
@@ -59,7 +67,7 @@ func (t *Target) Project(ctx context.Context, event Event) (Projection, error) {
 	if err := upsertTargetHead(ctx, tx, event); err != nil {
 		return Projection{}, err
 	}
-	stamp, err := insertReceipt(ctx, tx, event)
+	stamp, err := insertReceipt(ctx, tx, event, verifiedFingerprint)
 	if err != nil {
 		return Projection{}, err
 	}
@@ -105,10 +113,16 @@ func upsertTargetHead(ctx context.Context, tx pgx.Tx, event Event) error {
 	return nil
 }
 
-func insertReceipt(ctx context.Context, tx pgx.Tx, event Event) (time.Time, error) {
+func insertReceipt(ctx context.Context, tx pgx.Tx, event Event, verifiedFingerprint string) (time.Time, error) {
 	_, err := tx.Exec(ctx, `
-		INSERT INTO projection_receipts(commit_no,event_id)
-		VALUES ($1,$2) ON CONFLICT DO NOTHING`, event.Commit, event.Reference.EventID)
+		INSERT INTO projection_receipts(commit_no,event_id,content_fingerprint)
+		VALUES ($1,$2,$3)
+		ON CONFLICT (commit_no) DO UPDATE
+		SET content_fingerprint = CASE
+			WHEN projection_receipts.content_fingerprint IS NULL AND excluded.content_fingerprint IS NOT NULL
+			THEN excluded.content_fingerprint
+			ELSE projection_receipts.content_fingerprint
+		END`, event.Commit, event.Reference.EventID, nullableFingerprint(verifiedFingerprint))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("write target receipt: %w", err)
 	}
@@ -129,21 +143,31 @@ func insertReceipt(ctx context.Context, tx pgx.Tx, event Event) (time.Time, erro
 	return at, nil
 }
 
+func nullableFingerprint(fingerprint string) any {
+	if fingerprint == "" {
+		return nil
+	}
+	return fingerprint
+}
+
 type Rejection struct {
 	Fingerprint string    `json:"fingerprint"`
 	MessageID   string    `json:"message_id"`
 	Reason      string    `json:"reason"`
 	Occurrences int       `json:"occurrences"`
+	Commit      *int64    `json:"commit,omitempty"`
 	FirstSeen   time.Time `json:"first_seen"`
 	LastSeen    time.Time `json:"last_seen"`
 }
 
-func (t *Target) RecordRejection(ctx context.Context, fingerprint, messageID, reason string) error {
+func (t *Target) RecordRejection(ctx context.Context, fingerprint, messageID, reason string, commit *int64) error {
 	_, err := t.pool.Exec(ctx, `
-		INSERT INTO delivery_rejections(fingerprint,message_id,reason) VALUES ($1,$2,$3)
+		INSERT INTO delivery_rejections(fingerprint,message_id,reason,commit_no) VALUES ($1,$2,$3,$4)
 		ON CONFLICT (fingerprint) DO UPDATE SET
 			occurrences=delivery_rejections.occurrences+1,last_seen=clock_timestamp(),
-			reason=excluded.reason`, fingerprint, messageID, reason)
+			reason=excluded.reason,
+			commit_no=coalesce(delivery_rejections.commit_no,excluded.commit_no)`,
+		fingerprint, messageID, reason, commit)
 	if err != nil {
 		return fmt.Errorf("store rejected delivery: %w", err)
 	}
@@ -155,17 +179,39 @@ func (t *Target) Rejections(ctx context.Context, limit int) ([]Rejection, error)
 		return nil, fmt.Errorf("%w: invalid rejection page", identity.ErrInvalid)
 	}
 	rows, err := t.pool.Query(ctx, `
-		SELECT fingerprint,message_id,reason,occurrences,first_seen,last_seen
+		SELECT fingerprint,message_id,reason,occurrences,commit_no,first_seen,last_seen
 		FROM delivery_rejections ORDER BY last_seen DESC,fingerprint LIMIT $1`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query delivery rejections: %w", err)
 	}
 	defer rows.Close()
-	result := make([]Rejection, 0, limit)
+	return readRejections(rows)
+}
+
+// RejectionsForCommit returns every quarantined message attributed to an
+// accepted commit, so a fingerprint failure can be investigated without
+// scanning the whole quarantine table.
+func (t *Target) RejectionsForCommit(ctx context.Context, commit int64) ([]Rejection, error) {
+	if commit < 1 {
+		return nil, fmt.Errorf("%w: invalid rejection commit", identity.ErrInvalid)
+	}
+	rows, err := t.pool.Query(ctx, `
+		SELECT fingerprint,message_id,reason,occurrences,commit_no,first_seen,last_seen
+		FROM delivery_rejections WHERE commit_no=$1
+		ORDER BY last_seen DESC,fingerprint`, commit)
+	if err != nil {
+		return nil, fmt.Errorf("query delivery rejections for commit %d: %w", commit, err)
+	}
+	defer rows.Close()
+	return readRejections(rows)
+}
+
+func readRejections(rows pgx.Rows) ([]Rejection, error) {
+	result := make([]Rejection, 0)
 	for rows.Next() {
 		var rejection Rejection
 		if err := rows.Scan(&rejection.Fingerprint, &rejection.MessageID, &rejection.Reason,
-			&rejection.Occurrences, &rejection.FirstSeen, &rejection.LastSeen); err != nil {
+			&rejection.Occurrences, &rejection.Commit, &rejection.FirstSeen, &rejection.LastSeen); err != nil {
 			return nil, fmt.Errorf("decode delivery rejection: %w", err)
 		}
 		result = append(result, rejection)

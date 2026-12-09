@@ -165,21 +165,42 @@ func (p *Primary) History(ctx context.Context, request HistoryRequest) (HistoryP
 	return page, rows.Err()
 }
 
+// Confirmation modes reported on projection receipts. ReferenceConfirmed
+// means only an acceptance reference was delivered and projected;
+// FingerprintConfirmed means a fingerprint-bearing envelope was checked
+// against the authoritative payload digest.
+const (
+	ReferenceConfirmed   = "reference_confirmed"
+	FingerprintConfirmed = "fingerprint_confirmed"
+)
+
 type ReceiptStatus struct {
 	Reference
-	HasMatchingReceipt bool `json:"has_matching_receipt"`
+	HasMatchingReceipt bool    `json:"has_matching_receipt"`
+	ConfirmationMode   string  `json:"confirmation_mode,omitempty"`
+	ContentFingerprint *string `json:"content_fingerprint,omitempty"`
 }
 
 func (t *Target) Receipt(ctx context.Context, ref Reference) (ReceiptStatus, error) {
 	result := ReceiptStatus{Reference: ref}
+	var fingerprint *string
 	err := t.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM projection_receipts r
-			JOIN projected_frames p ON p.event_id=r.event_id AND p.commit_no=r.commit_no
-			WHERE r.commit_no=$1 AND r.event_id=$2)`, ref.Commit, ref.EventID).
-		Scan(&result.HasMatchingReceipt)
+		SELECT r.content_fingerprint FROM projection_receipts r
+		JOIN projected_frames p ON p.event_id=r.event_id AND p.commit_no=r.commit_no
+		WHERE r.commit_no=$1 AND r.event_id=$2`, ref.Commit, ref.EventID).
+		Scan(&fingerprint)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return result, nil
+	}
 	if err != nil {
 		return ReceiptStatus{}, fmt.Errorf("read target receipt: %w", err)
+	}
+	result.HasMatchingReceipt = true
+	result.ContentFingerprint = fingerprint
+	if fingerprint != nil {
+		result.ConfirmationMode = FingerprintConfirmed
+	} else {
+		result.ConfirmationMode = ReferenceConfirmed
 	}
 	return result, nil
 }

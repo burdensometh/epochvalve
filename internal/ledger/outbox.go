@@ -9,6 +9,7 @@ import (
 
 type Lease struct {
 	Reference
+	Digest   string
 	Holder   string
 	Attempts int
 	Deadline time.Time
@@ -42,7 +43,7 @@ func (p *Primary) Claim(ctx context.Context, holder string, limit int, ttl time.
 			FROM candidates c WHERE o.commit_no=c.commit_no
 			RETURNING o.commit_no,o.attempts,o.deadline
 		)
-		SELECT c.commit_no,a.event_id,c.attempts,c.deadline
+		SELECT c.commit_no,a.event_id,a.digest,c.attempts,c.deadline
 		FROM claimed c JOIN admissions a USING (commit_no) ORDER BY c.commit_no`,
 		holder, limit, ttl.Milliseconds())
 	if err != nil {
@@ -52,7 +53,7 @@ func (p *Primary) Claim(ctx context.Context, holder string, limit int, ttl time.
 	jobs := make([]Lease, 0, limit)
 	for rows.Next() {
 		job := Lease{Holder: holder}
-		if err := rows.Scan(&job.Commit, &job.EventID, &job.Attempts, &job.Deadline); err != nil {
+		if err := rows.Scan(&job.Commit, &job.EventID, &job.Digest, &job.Attempts, &job.Deadline); err != nil {
 			return nil, fmt.Errorf("decode outbox lease: %w", err)
 		}
 		jobs = append(jobs, job)

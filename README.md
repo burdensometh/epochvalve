@@ -25,6 +25,22 @@ A gap-free primary commit number comes from a transactional counter held until c
 
 The route request freezes a primary commit boundary. Approval to target checks contiguous matching target receipts through that boundary. Approval to legacy uses the synchronous legacy write path. Requests carry the expected route revision and a retryable request ID. Approval and cancellation are idempotent for a previously resolved request with the same decision. A route change never stops dual writes. A new generation with no admitted frame has an empty current head.
 
+## Delivery envelopes and receipt confirmation
+
+The broker carries two durable envelope versions side by side. Legacy publishers emit `epochvalve.acceptance-reference` (version 1) containing only the acceptance reference `(commit, event_id)`; their messages remain valid while they drain from the queues. The current publisher emits `epochvalve.acceptance-fingerprint` (version 2), which binds the reference to the authoritative payload fingerprint. The consumer decodes both versions and rejects envelopes whose wire type and version disagree.
+
+Both kinds point at the same accepted event and the target projection stays idempotent: re-delivery of either version touches the single existing `projected_frames` row and never creates a second event or receipt. Each projection receipt records how strongly it was confirmed:
+
+- `reference_confirmed` — only a legacy reference message was observed (`content_fingerprint` is null);
+- `fingerprint_confirmed` — a version 2 fingerprint was checked against the accepted payload digest.
+
+The marker is monotonic: once a receipt has a verified fingerprint, later legacy or duplicate messages cannot clear or replace it. `GET /v1/receipts/{commit}` reports `has_matching_receipt`, `confirmation_mode`, `content_fingerprint` and any quarantined messages attributed to that commit. `GET /v1/transport/rejections?commit={commit}` returns the same quarantine rows directly.
+
+A version 2 message whose fingerprint does not match the authority is quarantined permanently with a `content fingerprint mismatch` reason and then acknowledged, so the partition keeps delivering the following legitimate messages instead of redelivering the bad frame forever. Malformed envelopes and unknown references are quarantined the same way. The fingerprint is the canonical sample digest also used by the range reconciler, so evidence from both paths is comparable.
+
+Restarting a device registers a new boot token and a new epoch. Events that reuse a sequence number keep their own `(tenant, source, epoch, sequence)` identity: the retired epoch and the active generation store separate events, target rows and receipts, and late arrivals for the retired boot still land in that generation rather than colliding with the new one.
+
+
 ## Public endpoints
 
 | Operation | Method and path |
@@ -37,8 +53,8 @@ The route request freezes a primary commit boundary. Approval to target checks c
 | Read a specific event | GET `/v1/devices/{tenant}/{source}/events/{epoch}/{sequence}` |
 | Review boot assignment | GET `/v1/devices/{tenant}/{source}/epochs` or `/boots/{boot}` on the same device |
 | List registered devices | GET `/v1/devices/{tenant}` |
-| Inspect shipping | GET `/v1/transport/status`, `/v1/transport/outbox`, `/v1/transport/commits/{commit}`, `/v1/transport/rejections` |
-| Inspect a target receipt | GET `/v1/receipts/{commit}` |
+| Inspect shipping | GET `/v1/transport/status`, `/v1/transport/outbox`, `/v1/transport/commits/{commit}`, `/v1/transport/rejections` with optional `commit` filter |
+| Inspect a target receipt | GET `/v1/receipts/{commit}` with confirmation mode, fingerprint and quarantine reasons |
 | Read route state and history | GET `/v1/routes` and `/v1/routes/history` |
 | Request a transition | POST `/v1/routes/changes` with id, expected_revision, destination and reason |
 | Apply or cancel | POST `/v1/routes/changes/{id}/approve` or `/cancel` |

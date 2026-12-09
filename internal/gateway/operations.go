@@ -175,6 +175,21 @@ func (s *Service) rejections(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	commitFilter := r.URL.Query().Get("commit")
+	if commitFilter != "" {
+		commit, err := parseNumber("commit", commitFilter, 1, math.MaxInt64)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		result, err := s.Target.RejectionsForCommit(r.Context(), commit)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
 	result, err := s.Target.Rejections(r.Context(), int(limit))
 	if err != nil {
 		s.fail(w, r, err)

@@ -18,6 +18,9 @@ var PrimarySchema string
 //go:embed target.sql
 var TargetSchema string
 
+//go:embed projection_fingerprint.sql
+var TargetFingerprintSchema string
+
 var (
 	ErrEventMissing       = errors.New("event not found")
 	ErrProjectionConflict = errors.New("target has an incompatible event")

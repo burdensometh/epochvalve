@@ -170,6 +170,42 @@ def physical_report(through):
     assert matched == through
 
 
+def delivery_contract(head):
+    # Every newly published envelope carries a fingerprint, so a healthy
+    # projection records fingerprint-confirmed receipts rather than only
+    # reference confirmations. The same commit stays a single receipt row.
+    receipt = wait_for(
+        "fingerprint-confirmed target receipt",
+        lambda: (x if (x := http(f"/v1/receipts/{head['commit']}"))["confirmation_mode"]
+                 == "fingerprint_confirmed" else None))
+    assert receipt["has_matching_receipt"] and receipt["content_fingerprint"]
+    assert len(receipt["content_fingerprint"]) == 64
+    again = http(f"/v1/receipts/{head['commit']}")
+    assert again["content_fingerprint"] == receipt["content_fingerprint"]
+    assert again["rejections"] == []
+    quarantined = http(f"/v1/transport/rejections?commit={head['commit']}")
+    assert quarantined == []
+
+
+def generation_isolation():
+    # A retired boot and a restarted boot reuse sequence 9 and must land in
+    # their own generations with distinct events, commits and target rows.
+    # Re-posting identical samples returns the original commits as duplicates.
+    old = put("shared", "boot-one", 9, 109, 200)
+    new = put("shared", "boot-two", 9, 209, 200)
+    assert old["epoch"] == 1 and new["epoch"] == 2 and old["duplicate"] and new["duplicate"]
+    assert old["event_id"] != new["event_id"]
+    for receipt_commit in (old["commit"], new["commit"]):
+        row = wait_for(
+            "separate generations each projected",
+            lambda c=receipt_commit: (x if (x := http(f"/v1/receipts/{c}"))["has_matching_receipt"] else None))
+        assert row["confirmation_mode"] == "fingerprint_confirmed", row
+    legacy_generation = http(DEVICE_ROOT + "/shared/events/1/9")
+    active_generation = http(DEVICE_ROOT + "/shared/events/2/9")
+    assert legacy_generation["event_id"] == old["event_id"]
+    assert active_generation["event_id"] == new["event_id"]
+
+
 def controller():
     wait_for("gateway", ready)
     head = exercise_identity()
@@ -199,6 +235,7 @@ def controller():
     await_revision(2, pending_progress)
     assert current("shared")["served_from"] == "target"
     assert http(f"/v1/receipts/{head['commit']}")["has_matching_receipt"]
+    delivery_contract(head)
 
     rollback_progress = {worker: progress(worker) for worker in ("a", "b")}
     route_change("return-legacy", 2, "legacy")
@@ -216,6 +253,7 @@ def controller():
     wait_for("contiguous delivery", lambda: http("/v1/audit/frontier")["prefix_counts"]["receipts"] == end)
     assert end == 3 + 2 * (progress("a") + progress("b"))
     physical_report(end)
+    generation_isolation()
     assert http("/v1/audit/heads/" + TENANT + "/shared")["flags"] == []
     epochs = http("/v1/audit/epochs/" + TENANT + "/shared")["epochs"]
     assert [(row["epoch"], row["accepted"], row["accepted_after_retirement"], row["flags"])

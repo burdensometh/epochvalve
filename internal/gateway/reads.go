@@ -158,5 +158,17 @@ func (s *Service) receipt(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, fmt.Errorf("inspect receipt: %w", err))
 		return
 	}
-	writeJSON(w, http.StatusOK, target)
+	quarantined, err := s.Target.RejectionsForCommit(r.Context(), commit)
+	if err != nil {
+		s.fail(w, r, fmt.Errorf("inspect receipt rejections: %w", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, receiptView{ReceiptStatus: target, Rejections: quarantined})
+}
+
+// receiptView pairs the durable receipt confirmation level with any
+// quarantined deliveries attributed to the same accepted commit.
+type receiptView struct {
+	ledger.ReceiptStatus
+	Rejections []ledger.Rejection `json:"rejections"`
 }

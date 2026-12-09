@@ -28,7 +28,10 @@ func initialize(ctx context.Context, log *slog.Logger, config settings, primary,
 		{Name: "003-control", SQL: control.Schema},
 		{Name: "004-recovery", SQL: ledger.RecoverySchema},
 	}
-	destination := []migration{{Name: "001-projection", SQL: ledger.TargetSchema}}
+	destination := []migration{
+		{Name: "001-projection", SQL: ledger.TargetSchema},
+		{Name: "002-projection-fingerprint", SQL: ledger.TargetFingerprintSchema},
+	}
 	if err := applyMigrations(ctx, primary, source); err != nil {
 		return fmt.Errorf("initialize authority: %w", err)
 	}
