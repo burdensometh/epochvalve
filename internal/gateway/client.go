@@ -98,28 +98,85 @@ type SubmitResult struct {
 	Duplicates int                `json:"duplicates"`
 }
 
-func (c *Client) Submit(ctx context.Context, frames []identity.Frame) (SubmitResult, error) {
-	var result SubmitResult
-	err := c.call(ctx, http.MethodPost, "v1/events/batch", batchRequest{Events: frames}, &result)
-	if err != nil {
-		return SubmitResult{}, err
+// HeldEvent mirrors one parked frame in a 202 held batch response.
+type HeldEvent struct {
+	Device    identity.Device `json:"device"`
+	Boot      string          `json:"boot"`
+	Sequence  int64           `json:"sequence"`
+	BatchID   int64           `json:"batch_id"`
+	Position  int             `json:"position"`
+	State     string          `json:"state"`
+	Digest    string          `json:"digest"`
+	Duplicate bool            `json:"duplicate"`
+}
+
+// HeldResult describes a batch that is waiting for its boot registration. It
+// is not part of formal history until the corresponding registration claims it.
+type HeldResult struct {
+	State      string      `json:"state"`
+	Events     []HeldEvent `json:"events"`
+	Held       int         `json:"held"`
+	Duplicates int         `json:"duplicates"`
+}
+
+// Submit admits a batch when its boots are registered, or parks it when every
+// boot is still unknown. The returned Held flag distinguishes the two; callers
+// that only consume admitted frames should inspect it before reading Events.
+func (c *Client) Submit(ctx context.Context, frames []identity.Frame) (SubmitResult, HeldResult, bool, error) {
+	// The two response shapes share "state" and "events"; decode those first
+	// and count from the decoded entries rather than relying on shape-specific
+	// fields, since decoding rejects unknown fields.
+	var envelope struct {
+		State  string            `json:"state"`
+		Events []json.RawMessage `json:"events"`
 	}
-	if len(result.Events) != len(frames) || result.Created+result.Duplicates != len(frames) {
-		return SubmitResult{}, errors.New("gateway did not acknowledge the entire batch")
+	if err := c.call(ctx, http.MethodPost, "v1/events/batch", batchRequest{Events: frames}, &envelope); err != nil {
+		return SubmitResult{}, HeldResult{}, false, err
 	}
-	for i, frame := range frames {
-		accepted := result.Events[i]
-		if frame.Device != accepted.Device || frame.Sequence != accepted.Sequence {
-			return SubmitResult{}, fmt.Errorf("gateway returned a different identity at batch position %d", i)
+	if len(envelope.Events) != len(frames) {
+		return SubmitResult{}, HeldResult{}, false, errors.New("gateway did not acknowledge the entire batch")
+	}
+	if envelope.State == ledger.UnclaimedHeld {
+		held := HeldResult{State: envelope.State, Events: make([]HeldEvent, 0, len(envelope.Events))}
+		for _, entry := range envelope.Events {
+			var event HeldEvent
+			if err := json.Unmarshal(entry, &event); err != nil {
+				return SubmitResult{}, HeldResult{}, false, fmt.Errorf("decode held frame: %w", err)
+			}
+			held.Events = append(held.Events, event)
+			held.Held++
+			if event.Duplicate {
+				held.Duplicates++
+			}
+		}
+		return SubmitResult{}, held, true, nil
+	}
+
+	result := SubmitResult{Events: make([]ledger.Admission, 0, len(envelope.Events))}
+	for i, entry := range envelope.Events {
+		var event ledger.Admission
+		if err := json.Unmarshal(entry, &event); err != nil {
+			return SubmitResult{}, HeldResult{}, false, fmt.Errorf("decode admitted frame: %w", err)
+		}
+		frame := frames[i]
+		if frame.Device != event.Device || frame.Sequence != event.Sequence {
+			return SubmitResult{}, HeldResult{}, false, fmt.Errorf("gateway returned a different identity at batch position %d", i)
+		}
+		result.Events = append(result.Events, event)
+		if event.Duplicate {
+			result.Duplicates++
+		} else {
+			result.Created++
 		}
 	}
-	return result, nil
+	return result, HeldResult{}, false, nil
 }
 
 type Status struct {
-	Route     control.State      `json:"route"`
-	Transport ledger.OutboxStats `json:"transport"`
-	Metrics   map[string]uint64  `json:"metrics"`
+	Route     control.State           `json:"route"`
+	Transport ledger.OutboxStats      `json:"transport"`
+	Unclaimed ledger.UnclaimedSummary `json:"unclaimed"`
+	Metrics   map[string]uint64       `json:"metrics"`
 }
 
 func (c *Client) Status(ctx context.Context) (Status, error) {
@@ -127,9 +184,15 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	if err := c.call(ctx, http.MethodGet, "v1/routes", nil, &result.Route); err != nil {
 		return Status{}, err
 	}
-	if err := c.call(ctx, http.MethodGet, "v1/transport/status", nil, &result.Transport); err != nil {
+	var transport struct {
+		ledger.OutboxStats
+		Unclaimed ledger.UnclaimedSummary `json:"unclaimed"`
+	}
+	if err := c.call(ctx, http.MethodGet, "v1/transport/status", nil, &transport); err != nil {
 		return Status{}, err
 	}
+	result.Transport = transport.OutboxStats
+	result.Unclaimed = transport.Unclaimed
 	err := c.call(ctx, http.MethodGet, "metrics", nil, &result.Metrics)
 	return result, err
 }

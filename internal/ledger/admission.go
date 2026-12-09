@@ -21,6 +21,68 @@ func NewPrimary(pool *pgxpool.Pool) *Primary {
 	return &Primary{pool: pool}
 }
 
+// errAllUnclaimed signals that every frame in a batch names an unregistered
+// boot token and therefore must be parked rather than admitted.
+var errAllUnclaimed = errors.New("all frames await boot registration")
+
+// errBootNowRegistered signals that, while waiting on the device lock, a
+// concurrent registration created the boot, so the batch must take the normal
+// admission path instead of being parked.
+var errBootNowRegistered = errors.New("boot became registered during hold")
+
+// bootRef identifies one (tenant, source, boot) triple.
+type bootRef struct {
+	tenant, source, boot string
+}
+
+// bootsRegistered reports whether every supplied boot now has an epoch. It
+// must run while the relevant device rows are locked.
+func bootsRegistered(ctx context.Context, tx pgx.Tx, refs []bootRef) (bool, error) {
+	for _, ref := range refs {
+		var exists bool
+		err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM device_epochs WHERE tenant=$1 AND source=$2 AND boot=$3)`,
+			ref.tenant, ref.source, ref.boot).Scan(&exists)
+		if err != nil {
+			return false, fmt.Errorf("recheck boot registration: %w", err)
+		}
+		if !exists {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// allBootsUnknown reports whether every distinct (device, boot) pair is absent
+// from device_epochs. A single registered boot means the batch follows the
+// normal admission path, where an unknown boot still returns not-found.
+func (p *Primary) allBootsUnknown(ctx context.Context, prepared []preparedFrame) (bool, error) {
+	seen := make(map[bootRef]bool, len(prepared))
+	refs := make([]bootRef, 0, len(prepared))
+	for _, item := range prepared {
+		ref := bootRef{item.frame.Tenant, item.frame.Source, item.frame.Boot}
+		if !seen[ref] {
+			seen[ref] = true
+			refs = append(refs, ref)
+		}
+	}
+	for _, ref := range refs {
+		var exists bool
+		err := p.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM device_epochs WHERE tenant=$1 AND source=$2 AND boot=$3)`,
+			ref.tenant, ref.source, ref.boot).Scan(&exists)
+		if err != nil {
+			return false, fmt.Errorf("check boot registration: %w", err)
+		}
+		if exists {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 type preparedFrame struct {
 	frame  identity.Frame
 	raw    []byte
@@ -70,6 +132,14 @@ func (p *Primary) AcceptBatch(ctx context.Context, frames []identity.Frame) ([]A
 	prepared, devices, err := prepareFrames(frames)
 	if err != nil {
 		return nil, err
+	}
+	// A batch whose boot tokens are all unregistered is parked until the boot
+	// is claimed. Batches mixing registered and unknown boots keep the
+	// original not-found semantics so callers cannot split an atomic unit.
+	if unknown, err := p.allBootsUnknown(ctx, prepared); err != nil {
+		return nil, err
+	} else if unknown {
+		return nil, errAllUnclaimed
 	}
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {

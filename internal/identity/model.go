@@ -90,6 +90,10 @@ type Registration struct {
 	Epoch
 	ActiveEpoch int64 `json:"active_epoch"`
 	Created     bool  `json:"created"`
+
+	// Claims is populated only when a claim hook resolved pending batches
+	// during the registration transaction. It carries a ledger.ClaimResult.
+	Claims any `json:"claims,omitempty"`
 }
 
 type State struct {

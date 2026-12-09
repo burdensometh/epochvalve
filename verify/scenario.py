@@ -147,7 +147,18 @@ def exercise_identity():
     failed_batch = [event("shared", "boot-two", 10, 210), event("shared", "boot-two", 9, 999)]
     assert http("/v1/events/batch", {"events": failed_batch}, 409)["code"] == "conflict"
     http(DEVICE_ROOT + "/shared/events/2/10", status=404)
-    assert put("shared", "unknown", 901, 10, 404)["code"] == "not_found"
+    # An unregistered boot is no longer rejected: its frame is parked in the
+    # unclaimed area and stays invisible to current/history until claimed.
+    parked = put("shared", "unknown", 901, 10, 202)
+    assert parked["state"] == "held" and parked["events"][0]["sequence"] == 901
+    parked_batch = parked["events"][0]["batch_id"]
+    held_view = http(DEVICE_ROOT + "/shared/unclaimed?state=held&frames=true")
+    assert [b["batch_id"] for b in held_view["batches"]] == [parked_batch]
+    assert held_view["batches"][0]["frames"][0]["body"]["reading"] == 10
+    # Resending the exact batch is idempotent and returns the same batch id.
+    parked_again = put("shared", "unknown", 901, 10, 202)
+    assert parked_again["events"][0]["batch_id"] == parked_batch
+    assert parked_again["events"][0]["duplicate"]
     assert current("shared")["event"]["event_id"] == head["event_id"]
     old_read = http(DEVICE_ROOT + "/shared/events/1/9")
     assert old_read["body"]["reading"] == 109
@@ -156,7 +167,40 @@ def exercise_identity():
                      f"&through={result['through_commit']}")
     keys = [row["event_id"] for row in result["events"] + next_page["events"]]
     assert keys == [old["event_id"], head["event_id"], late["event_id"]]
+    exercise_unclaimed()
     return head
+
+
+def exercise_unclaimed():
+    # Two held batches reuse one sequence. Equal content dedupes; conflicting
+    # content rejects the whole later batch while the clean batch still claims.
+    claim("parked", "boot-p", 0, "agent-a")
+    clean = http("/v1/events/batch", {"events": [
+        event("parked", "boot-q", 5, 500), event("parked", "boot-q", 6, 600),
+    ]}, 202)
+    clashing = http("/v1/events/batch", {"events": [
+        event("parked", "boot-q", 5, 501), event("parked", "boot-q", 7, 700),
+    ]}, 202)
+    equal_reuse = http("/v1/events/batch", {"events": [
+        event("parked", "boot-q", 5, 500),
+    ]}, 202)
+    clean_id = clean["events"][0]["batch_id"]
+    clash_id = clashing["events"][0]["batch_id"]
+    reuse_id = equal_reuse["events"][0]["batch_id"]
+    # The boot-q frames are still parked even though the device has an epoch 1.
+    pending = http(DEVICE_ROOT + "/parked/unclaimed?state=held")
+    assert {b["batch_id"] for b in pending["batches"]} == {clean_id, clash_id, reuse_id}
+    claim("parked", "boot-q", 1, "agent-a")
+    resolved = http(DEVICE_ROOT + "/parked/unclaimed")
+    state_by_id = {b["batch_id"]: b["state"] for b in resolved["batches"]}
+    assert state_by_id[clean_id] == "admitted"
+    assert state_by_id[clash_id] == "rejected"
+    assert state_by_id[reuse_id] == "admitted"
+    # The clashing batch's innocent sequence 7 never entered formal history.
+    history_rows = http(DEVICE_ROOT + "/parked/events")["events"]
+    assert sorted(row["sequence"] for row in history_rows) == [5, 6]
+    assert all(row["epoch"] == 2 for row in history_rows)
+    http(DEVICE_ROOT + "/parked/events/2/7", status=404)
 
 
 def physical_report(through):

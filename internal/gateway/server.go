@@ -36,6 +36,7 @@ type metrics struct {
 	serviceErrors atomic.Uint64
 	accepted      atomic.Uint64
 	duplicates    atomic.Uint64
+	held          atomic.Uint64
 	legacyReads   atomic.Uint64
 	targetReads   atomic.Uint64
 	fallbackReads atomic.Uint64
@@ -54,6 +55,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/devices/{tenant}/{source}/current", s.current)
 	mux.HandleFunc("GET /v1/devices/{tenant}/{source}/events", s.history)
 	mux.HandleFunc("GET /v1/devices/{tenant}/{source}/events/{epoch}/{sequence}", s.event)
+	mux.HandleFunc("GET /v1/devices/{tenant}/{source}/unclaimed", s.unclaimed)
 	mux.HandleFunc("POST /v1/events", s.accept)
 	mux.HandleFunc("GET /v1/export", s.exportEvents)
 	mux.HandleFunc("POST /v1/events/batch", s.batch)
@@ -194,6 +196,7 @@ func (s *Service) statistics(w http.ResponseWriter, _ *http.Request) {
 		"errors":           s.metrics.serviceErrors.Load(),
 		"accepted":         s.metrics.accepted.Load(),
 		"duplicates":       s.metrics.duplicates.Load(),
+		"held":             s.metrics.held.Load(),
 		"legacy_reads":     s.metrics.legacyReads.Load(),
 		"target_reads":     s.metrics.targetReads.Load(),
 		"fallback_reads":   s.metrics.fallbackReads.Load(),

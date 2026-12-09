@@ -23,7 +23,7 @@ func serveGateway(ctx context.Context, log *slog.Logger, config settings, primar
 	primary := ledger.NewPrimary(primaryPool)
 	target := ledger.NewTarget(targetPool)
 	service := &gateway.Service{
-		Identity: identity.NewStore(primaryPool),
+		Identity: identity.NewStore(primaryPool).WithClaimHook(primary.ClaimHook()),
 		Primary:  primary, Target: target,
 		Control: control.New(primaryPool, primary, target),
 		Audit:   audit.New(primaryPool, targetPool),

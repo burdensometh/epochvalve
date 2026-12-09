@@ -12,10 +12,28 @@ import (
 
 type Store struct {
 	pool *pgxpool.Pool
+	hook ClaimHook
 }
+
+// ClaimHook runs inside the registration transaction after a new epoch is
+// committed to device_epochs but before the transaction commits. The device row
+// is already locked FOR UPDATE, so pending batches cannot move concurrently.
+// It receives the resolved route revision alongside the new epoch number and
+// returns the advanced acceptance clock plus an opaque claim summary (a
+// ledger.ClaimResult, or nil). A nil hook is a no-op.
+type ClaimHook func(ctx context.Context, tx pgx.Tx, device Device, epoch int64,
+	revision int64, clock int64) (advancedClock int64, summary any, err error)
 
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
+}
+
+// WithClaimHook returns a store that invokes hook whenever a registration
+// creates a new epoch. The hook shares the registration transaction.
+func (s *Store) WithClaimHook(hook ClaimHook) *Store {
+	copy := *s
+	copy.hook = hook
+	return &copy
 }
 
 func (s *Store) Register(ctx context.Context, claim Claim) (Registration, error) {
@@ -28,7 +46,7 @@ func (s *Store) Register(ctx context.Context, claim Claim) (Registration, error)
 	}
 	defer tx.Rollback(ctx)
 
-	result, err := register(ctx, tx, claim)
+	result, err := register(ctx, tx, claim, s.hook)
 	if err != nil {
 		return Registration{}, err
 	}
@@ -38,7 +56,7 @@ func (s *Store) Register(ctx context.Context, claim Claim) (Registration, error)
 	return result, nil
 }
 
-func register(ctx context.Context, tx pgx.Tx, claim Claim) (Registration, error) {
+func register(ctx context.Context, tx pgx.Tx, claim Claim, hook ClaimHook) (Registration, error) {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO devices(tenant, source, active_epoch)
 		VALUES ($1,$2,0) ON CONFLICT (tenant, source) DO NOTHING`,
@@ -105,6 +123,33 @@ func register(ctx context.Context, tx pgx.Tx, claim Claim) (Registration, error)
 		WHERE tenant=$1 AND source=$2`, next.Tenant, next.Source, next.Number)
 	if err != nil {
 		return Registration{}, fmt.Errorf("publish active epoch: %w", err)
+	}
+	if hook != nil {
+		var revision int64
+		if err := tx.QueryRow(ctx, `
+			SELECT revision FROM route_state WHERE singleton FOR SHARE`).Scan(&revision); err != nil {
+			return Registration{}, fmt.Errorf("pin route revision for claim: %w", err)
+		}
+		var clock int64
+		if err := tx.QueryRow(ctx, `
+			SELECT last_commit FROM acceptance_clock WHERE singleton FOR UPDATE`).Scan(&clock); err != nil {
+			return Registration{}, fmt.Errorf("reserve claim clock: %w", err)
+		}
+		advanced, summary, err := hook(ctx, tx, claim.Device, next.Number, revision, clock)
+		if err != nil {
+			return Registration{}, err
+		}
+		if advanced != clock {
+			if _, err := tx.Exec(ctx, `
+				UPDATE acceptance_clock SET last_commit=$1 WHERE singleton`, advanced); err != nil {
+				return Registration{}, fmt.Errorf("advance claim clock: %w", err)
+			}
+		}
+		registration := Registration{Epoch: next, ActiveEpoch: next.Number, Created: true}
+		if summary != nil {
+			registration.Claims = summary
+		}
+		return registration, nil
 	}
 	return Registration{Epoch: next, ActiveEpoch: next.Number, Created: true}, nil
 }

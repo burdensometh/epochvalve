@@ -82,8 +82,16 @@ func (s sender) consume(ctx context.Context, input io.Reader, batchSize int) err
 
 func (s sender) send(ctx context.Context, frames []identity.Frame) error {
 	for attempt := 0; ; attempt++ {
-		result, err := s.client.Submit(ctx, frames)
+		result, held, isHeld, err := s.client.Submit(ctx, frames)
 		if err == nil {
+			if isHeld {
+				for _, entry := range held.Events {
+					if err := s.out.Encode(entry); err != nil {
+						return fmt.Errorf("print held frame %d: %w", entry.BatchID, err)
+					}
+				}
+				return nil
+			}
 			for _, receipt := range result.Events {
 				if err := s.out.Encode(receipt); err != nil {
 					return fmt.Errorf("print accepted event %d: %w", receipt.Commit, err)

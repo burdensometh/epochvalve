@@ -8,6 +8,7 @@ import (
 	"epochvalve/internal/audit"
 	"epochvalve/internal/control"
 	"epochvalve/internal/identity"
+	"epochvalve/internal/ledger"
 )
 
 func (s *Service) route(w http.ResponseWriter, r *http.Request) {
@@ -189,5 +190,13 @@ func (s *Service) transportStatus(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, report)
+	unclaimed, err := s.Primary.UnclaimedTotals(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		ledger.OutboxStats
+		Unclaimed ledger.UnclaimedSummary `json:"unclaimed"`
+	}{OutboxStats: report, Unclaimed: unclaimed})
 }
