@@ -199,6 +199,37 @@ func (t *Target) ReceiptRange(ctx context.Context, after, through int64) ([]Refe
 	return readReferences(rows)
 }
 
+// ReceiptSnapshot reads every matching receipt through a frozen fence from a
+// single repeatable-read snapshot. A manifest built from it cannot mix
+// observations from two moments if the projection advances mid-scan.
+func (t *Target) ReceiptSnapshot(ctx context.Context, through int64) ([]Reference, error) {
+	if through < 0 {
+		return nil, fmt.Errorf("%w: negative receipt snapshot fence", identity.ErrInvalid)
+	}
+	options := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	tx, err := t.pool.BeginTx(ctx, options)
+	if err != nil {
+		return nil, fmt.Errorf("begin receipt snapshot: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `
+		SELECT r.commit_no,r.event_id FROM projection_receipts r
+		JOIN projected_frames p ON p.event_id=r.event_id AND p.commit_no=r.commit_no
+		WHERE r.commit_no>0 AND r.commit_no<=$1 ORDER BY r.commit_no`, through)
+	if err != nil {
+		return nil, fmt.Errorf("scan receipt snapshot: %w", err)
+	}
+	defer rows.Close()
+	result, err := readReferences(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("finish receipt snapshot: %w", err)
+	}
+	return result, nil
+}
+
 func (p *Primary) References(ctx context.Context, after, through int64) ([]Reference, error) {
 	if after < 0 || through < after || through-after > 4096 {
 		return nil, fmt.Errorf("%w: invalid authority window", identity.ErrInvalid)

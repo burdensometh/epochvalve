@@ -25,6 +25,20 @@ A gap-free primary commit number comes from a transactional counter held until c
 
 The route request freezes a primary commit boundary. Approval to target checks contiguous matching target receipts through that boundary. Approval to legacy uses the synchronous legacy write path. Requests carry the expected route revision and a retryable request ID. Approval and cancellation are idempotent for a previously resolved request with the same decision. A route change never stops dual writes. A new generation with no admitted frame has an empty current head.
 
+## Approval handover manifest
+
+Approving a route change also freezes a handover manifest: the target receipts that existed through the change's immutable fence, captured from one consistent target snapshot and committed in the same transaction as the route revision. Read from the authority database, it is the approval's delivery result and stays fixed if frames are admitted concurrently, a later route change rolls back, or the target keeps advancing after the fact. Because the boundary is frozen at approval, a manifest never absorbs frames admitted outside its event range, so it can always be re-verified against the range it covered then.
+
+The receipts are ordered by manifest position and split into fixed-size segments (frozen per manifest). Each segment exposes a content digest scoped to the change id, fence, revision, segment size and segment number, so an identical-looking segment from a different approval cannot be confirmed against this one. Reading resumes where delivery left off: the manifest tracks the verified prefix, and a bare read returns segments starting at it. Confirmation advances the prefix only for the next expected segment; re-sending the same request ID returns the stored result unchanged, and a segment already covered by the prefix is acknowledged without advancing again. Retrying a completed delivery is idempotent. Once every segment is confirmed, the manifest records a delivery digest covering all segment digests and exposes the final result against the approval record.
+
+| Handover operation | Method and path |
+| --- | --- |
+| Read manifest and resume segments | GET `/v1/routes/changes/{id}/handover` with optional `after` and `limit` |
+| Confirm one delivered segment | POST `/v1/routes/changes/{id}/handover/{segment}/confirm` |
+| Read the final delivery digest | GET `/v1/routes/changes/{id}/handover/digest` |
+
+The confirm body carries `request_id` (retryable, scoped to the change) and the segment `digest` read from the manifest. Omitting `after` resumes from the verified prefix; passing `after=0` replays the manifest from the start. The approval record returned by `GET /v1/routes/changes/{id}` and `POST .../approve` includes a `handover` summary with the counts, verified progress and, once delivered, the final digest.
+
 ## Public endpoints
 
 | Operation | Method and path |
@@ -43,6 +57,9 @@ The route request freezes a primary commit boundary. Approval to target checks c
 | Request a transition | POST `/v1/routes/changes` with id, expected_revision, destination and reason |
 | Apply or cancel | POST `/v1/routes/changes/{id}/approve` or `/cancel` |
 | Query how much has caught up | GET `/v1/routes/changes/{id}/coverage` |
+| Read approval handover and resume segments | GET `/v1/routes/changes/{id}/handover` |
+| Confirm one delivered segment | POST `/v1/routes/changes/{id}/handover/{segment}/confirm` |
+| Read the final delivery digest | GET `/v1/routes/changes/{id}/handover/digest` |
 | Inspect both physical layouts | GET `/v1/audit` with an exclusive after and optional inclusive through |
 | Check device heads and epoch cohorts | GET `/v1/audit/heads/{tenant}/{source}` and `/v1/audit/epochs/{tenant}/{source}` |
 | Compare physical frontiers | GET `/v1/audit/frontier` |

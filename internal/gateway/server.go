@@ -65,6 +65,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/routes/changes/{id}/approve", s.approve)
 	mux.HandleFunc("POST /v1/routes/changes/{id}/cancel", s.cancel)
 	mux.HandleFunc("GET /v1/routes/changes/{id}/coverage", s.coverage)
+	mux.HandleFunc("GET /v1/routes/changes/{id}/handover", s.handover)
+	mux.HandleFunc("POST /v1/routes/changes/{id}/handover/{segment}/confirm", s.confirmHandover)
+	mux.HandleFunc("GET /v1/routes/changes/{id}/handover/digest", s.handoverDigest)
 	mux.HandleFunc("GET /v1/audit", s.reconcile)
 	mux.HandleFunc("GET /v1/audit/frontier", s.frontier)
 	mux.HandleFunc("GET /v1/audit/epochs/{tenant}/{source}", s.epochAudit)
@@ -106,9 +109,14 @@ func (s *Service) fail(w http.ResponseWriter, r *http.Request, err error) {
 		detail = problem{Code: "invalid_request", Message: err.Error()}
 		s.metrics.badInput.Add(1)
 	case errors.Is(err, identity.ErrDevice), errors.Is(err, identity.ErrBoot),
-		errors.Is(err, ledger.ErrEventMissing), errors.Is(err, control.ErrChangeMissing):
+		errors.Is(err, ledger.ErrEventMissing), errors.Is(err, control.ErrChangeMissing),
+		errors.Is(err, control.ErrHandoverMissing):
 		status = http.StatusNotFound
 		detail = problem{Code: "not_found", Message: err.Error()}
+	case errors.Is(err, control.ErrNotDelivered):
+		status = http.StatusConflict
+		detail = problem{Code: "not_delivered", Message: err.Error()}
+		s.metrics.conflicts.Add(1)
 	case errors.Is(err, control.ErrNotCaughtUp):
 		status = http.StatusConflict
 		detail = problem{Code: "target_behind", Message: err.Error()}

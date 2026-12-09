@@ -160,7 +160,19 @@ func (s *Service) resolve(ctx context.Context, id, resolution string) (Change, e
 		}
 		next := state.Revision + 1
 		revision = &next
-		_, err := tx.Exec(ctx, `
+
+		// Freeze the receipts this approval covers. The fence is immutable,
+		// so frames admitted after this point (even across a later rollback)
+		// never enter the manifest.
+		receipts, err := s.snapshotReceipts(ctx, change.Fence)
+		if err != nil {
+			return Change{}, err
+		}
+		if err := writeManifest(ctx, tx, change, next, receipts); err != nil {
+			return Change{}, err
+		}
+
+		_, err = tx.Exec(ctx, `
 			UPDATE route_state SET revision=$1,mode=$2,fence=$3,updated_at=clock_timestamp()
 			WHERE singleton`, next, change.Destination, change.Fence)
 		if err != nil {

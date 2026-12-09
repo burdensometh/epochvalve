@@ -15,6 +15,9 @@ import (
 //go:embed schema.sql
 var Schema string
 
+//go:embed handover.sql
+var HandoverSchema string
+
 const (
 	Legacy    = "legacy"
 	Target    = "target"

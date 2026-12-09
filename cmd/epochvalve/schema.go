@@ -27,6 +27,7 @@ func initialize(ctx context.Context, log *slog.Logger, config settings, primary,
 		{Name: "002-acceptance", SQL: ledger.PrimarySchema},
 		{Name: "003-control", SQL: control.Schema},
 		{Name: "004-recovery", SQL: ledger.RecoverySchema},
+		{Name: "005-handover", SQL: control.HandoverSchema},
 	}
 	destination := []migration{{Name: "001-projection", SQL: ledger.TargetSchema}}
 	if err := applyMigrations(ctx, primary, source); err != nil {

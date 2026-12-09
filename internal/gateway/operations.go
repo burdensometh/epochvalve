@@ -66,7 +66,7 @@ func (s *Service) getChange(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, change)
+	s.withHandover(w, r, change)
 }
 
 func (s *Service) approve(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +75,7 @@ func (s *Service) approve(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, change)
+	s.withHandover(w, r, change)
 }
 
 func (s *Service) cancel(w http.ResponseWriter, r *http.Request) {
