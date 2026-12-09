@@ -22,6 +22,17 @@ import (
 func serveGateway(ctx context.Context, log *slog.Logger, config settings, primaryPool, targetPool *pgxpool.Pool) error {
 	primary := ledger.NewPrimary(primaryPool)
 	target := ledger.NewTarget(targetPool)
+	// The degraded boundary certificate and read journal live in the target.
+	// The registered migration creates them during `init`; this idempotent
+	// ensure also covers a gateway started against an already initialised
+	// target that has not run the newest migration.
+	schemaCtx, schemaCancel := context.WithTimeout(ctx, 15*time.Second)
+	if err := target.EnsureDegradedSchema(schemaCtx); err != nil {
+		log.Warn("degraded read schema not ready; boundary degradation may be unavailable", "error", err)
+	} else {
+		log.Info("degraded boundary schema ready")
+	}
+	schemaCancel()
 	service := &gateway.Service{
 		Identity: identity.NewStore(primaryPool),
 		Primary:  primary, Target: target,

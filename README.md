@@ -25,6 +25,21 @@ A gap-free primary commit number comes from a transactional counter held until c
 
 The route request freezes a primary commit boundary. Approval to target checks contiguous matching target receipts through that boundary. Approval to legacy uses the synchronous legacy write path. Requests carry the expected route revision and a retryable request ID. Approval and cancellation are idempotent for a previously resolved request with the same decision. A route change never stops dual writes. A new generation with no admitted frame has an empty current head.
 
+### Degraded boundary reads during a primary outage
+
+A successful approval to `target` durably records a cutover boundary certificate in the target database (`cutover_boundaries`): the frozen fence, the route revision, the change id and the verified matched count. The certificate is written before the primary route revision flips and is idempotent by change id.
+
+If the primary authority becomes unreachable after the cutover, the gateway falls back to the independent target store for the read endpoints:
+
+- `GET /v1/devices/{tenant}/{source}/events` serves the confirmed prefix `commit <= fence` with the same `events` / `through_commit` / `next_after` pagination shape. The response adds `"degraded": true`, a `"boundary"` certificate object, `"boundary_fence"` and a `"confirmation"` block whose `state` is one of `boundary_prefix_served`, `request_extends_beyond_boundary` (the requested `through` exceeds the fence; the page is clamped and later commits are omitted), or `window_entirely_beyond_boundary` (the `after` cursor is already at/after the fence; the page is empty but the response explicitly says the window is unconfirmed instead of looking like no data). Response headers `X-EpochValve-Degraded`, `X-EpochValve-Boundary-Fence` and `X-EpochValve-Confirmation` carry the same signal.
+- `GET /v1/devices/{tenant}/{source}/current` returns the device head reconstructed at the fence (`boundary_head_confirmed`, pinned to the greatest `(epoch, sequence)` at or below the fence) or an explicit `boundary_empty_head` with `event: null` and `confirmation.live_head = "unconfirmed"` when the confirmed prefix has no frame for the device. Rows physically present beyond the fence are reported as `beyond_boundary_frames` / `beyond_boundary_max_commit` but are not presented as the live head.
+- `GET /v1/devices/{tenant}/{source}/events/{epoch}/{sequence}` returns a boundary-confirmed event with the same marker, or HTTP `409` with code `boundary_unconfirmed` when the key is beyond the fence or absent from the target, so an unconfirmable event is never reported as a plain not-found.
+- If no cutover boundary certificate exists and the primary is down, reads fail with HTTP `503` code `degraded_boundary_unavailable` rather than inventing a boundary.
+
+Every degraded read is appended to the target-side `degraded_read_journal` with the endpoint, window parameters, the boundary used, the confirmation outcome and the returned count. The journal and certificates are reviewable at `GET /v1/degraded/reads` (cursor `after` is the journal id; optional `tenant`/`source` filters) and `GET /v1/degraded/boundaries` (cursor `after` is the route revision); `GET /v1/degraded/status` reports the live primary probe, current mode (`normal` or `degraded_boundary`), the latest certificate and the journal count. The same handlers are aliased under `/v1/routes/degraded`, `/v1/routes/degraded-reads` and `/v1/routes/boundaries`. These evidence endpoints read only the target and stay available during the outage; after the primary recovers the ordinary read path resumes automatically (no restart) and the journal remains queryable. Degraded read counters are exposed on `/metrics` as `degraded_history_reads`, `degraded_current_reads` and `degraded_event_reads`.
+
+The workspace guide documents a local TCP relay (`/home/node/.epochvalve-fixture/primary-local-link.py`) that fronts the primary on `127.0.0.1:5432`; stopping that relay simulates a brief primary loss for this degradation path.
+
 ## Public endpoints
 
 | Operation | Method and path |
@@ -40,6 +55,7 @@ The route request freezes a primary commit boundary. Approval to target checks c
 | Inspect shipping | GET `/v1/transport/status`, `/v1/transport/outbox`, `/v1/transport/commits/{commit}`, `/v1/transport/rejections` |
 | Inspect a target receipt | GET `/v1/receipts/{commit}` |
 | Read route state and history | GET `/v1/routes` and `/v1/routes/history` |
+| Degraded boundary status and evidence | GET `/v1/degraded/status`, `/v1/degraded/reads`, `/v1/degraded/boundaries` (aliases `/v1/routes/degraded`, `/v1/routes/degraded-reads`, `/v1/routes/boundaries`) |
 | Request a transition | POST `/v1/routes/changes` with id, expected_revision, destination and reason |
 | Apply or cancel | POST `/v1/routes/changes/{id}/approve` or `/cancel` |
 | Query how much has caught up | GET `/v1/routes/changes/{id}/coverage` |

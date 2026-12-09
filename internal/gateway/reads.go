@@ -17,24 +17,53 @@ type Current struct {
 	Route      control.State `json:"route"`
 	ServedFrom string        `json:"served_from"`
 	Fallback   string        `json:"fallback,omitempty"`
+
+	// Degraded-only fields. They are omitted on ordinary responses so the
+	// established contract is unchanged when the primary is healthy.
+	Fence             int64                   `json:"fence,omitempty"`
+	Degraded          bool                    `json:"degraded,omitempty"`
+	DegradedReason    string                  `json:"degraded_reason,omitempty"`
+	Boundary          *ledger.CutoverBoundary `json:"boundary,omitempty"`
+	BoundaryFence     int64                   `json:"boundary_fence,omitempty"`
+	Confirmation      *Confirmation           `json:"confirmation,omitempty"`
+	DegradedJournalID int64                   `json:"degraded_journal_id,omitempty"`
 }
 
 func (s *Service) current(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	route, err := s.Control.Current(ctx)
-	if err != nil {
+	device := fromPath(r)
+	attemptCtx, cancel := context.WithTimeout(ctx, primaryAttemptBudget)
+	defer cancel()
+	view, err := s.buildCurrent(attemptCtx, device)
+	if err == nil {
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	if !isPrimaryOutage(err) {
 		s.fail(w, r, err)
 		return
 	}
-	head, err := s.Primary.Current(ctx, fromPath(r))
+	s.Logger.Warn("primary current read unavailable; serving cutover boundary head",
+		"device", device, "error", err)
+	s.degradedCurrent(w, r, ctx, device, err)
+}
+
+// buildCurrent is the authoritative-primary read path. The primary accepted
+// head is the authority; when the route is on target the target projection is
+// verified against it before being preferred, and the legacy layout is the
+// final equivalent fallback.
+func (s *Service) buildCurrent(ctx context.Context, device identity.Device) (Current, error) {
+	route, err := s.Control.Current(ctx)
 	if err != nil {
-		s.fail(w, r, err)
-		return
+		return Current{}, err
+	}
+	head, err := s.Primary.Current(ctx, device)
+	if err != nil {
+		return Current{}, err
 	}
 	view := Current{Head: head, Route: route, ServedFrom: "authority"}
 	if head.Event == nil {
-		writeJSON(w, http.StatusOK, view)
-		return
+		return view, nil
 	}
 	authority := *head.Event
 	if route.Mode == control.Target {
@@ -42,8 +71,7 @@ func (s *Service) current(w http.ResponseWriter, r *http.Request) {
 			view.Event = &candidate
 			view.ServedFrom = "target"
 			s.metrics.targetReads.Add(1)
-			writeJSON(w, http.StatusOK, view)
-			return
+			return view, nil
 		}
 		view.Fallback = "target_unavailable_or_behind"
 	}
@@ -58,7 +86,7 @@ func (s *Service) current(w http.ResponseWriter, r *http.Request) {
 	if view.Fallback != "" {
 		s.metrics.fallbackReads.Add(1)
 	}
-	writeJSON(w, http.StatusOK, view)
+	return view, nil
 }
 
 func (s *Service) tryTarget(ctx context.Context, authority ledger.Event) (ledger.Event, bool) {
@@ -83,7 +111,7 @@ func equivalent(a, b ledger.Event) bool {
 func (s *Service) history(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	device := fromPath(r)
-	if _, err := s.Identity.State(ctx, device); err != nil {
+	if err := device.Validate(); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -92,12 +120,7 @@ func (s *Service) history(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	watermark, err := s.Primary.Watermark(ctx)
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	through, err := optionNumber(r, "through", watermark, after, watermark)
+	requestedThrough, err := throughOption(r, after)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -112,14 +135,62 @@ func (s *Service) history(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	result, err := s.Primary.History(ctx, ledger.HistoryRequest{
-		Device: device, Epoch: epoch, AfterCommit: after, ThroughCommit: through, Limit: int(limit),
-	})
-	if err != nil {
+
+	attemptCtx, cancel := context.WithTimeout(ctx, primaryAttemptBudget)
+	defer cancel()
+	page, err := s.readPrimaryHistory(attemptCtx, device, after, requestedThrough, epoch, int(limit))
+	if err == nil {
+		writeJSON(w, http.StatusOK, page)
+		return
+	}
+	if !isPrimaryOutage(err) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	s.Logger.Warn("primary history read unavailable; serving cutover boundary",
+		"device", device, "after", after, "error", err)
+	s.degradedHistory(w, r, ctx, device, after, epoch, int(limit), requestedThrough, err)
+}
+
+// throughOption parses an optional explicit through while enforcing the same
+// lower bound as the established contract. The upper bound (the primary
+// watermark) is applied by readPrimaryHistory when the authority is reachable;
+// in degraded mode the cutover fence becomes the upper bound.
+func throughOption(r *http.Request, after int64) (*int64, error) {
+	raw, ok := r.URL.Query()["through"]
+	if !ok {
+		return nil, nil
+	}
+	if len(raw) != 1 {
+		return nil, fmt.Errorf("%w: through occurs more than once", identity.ErrInvalid)
+	}
+	value, err := parseNumber("through", raw[0], after, math.MaxInt64)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+func (s *Service) readPrimaryHistory(ctx context.Context, device identity.Device, after int64,
+	requestedThrough *int64, epoch int64, limit int) (ledger.HistoryPage, error) {
+	if _, err := s.Identity.State(ctx, device); err != nil {
+		return ledger.HistoryPage{}, err
+	}
+	watermark, err := s.Primary.Watermark(ctx)
+	if err != nil {
+		return ledger.HistoryPage{}, err
+	}
+	through := watermark
+	if requestedThrough != nil {
+		if *requestedThrough > watermark {
+			return ledger.HistoryPage{}, fmt.Errorf("%w: through exceeds the committed primary watermark",
+				identity.ErrInvalid)
+		}
+		through = *requestedThrough
+	}
+	return s.Primary.History(ctx, ledger.HistoryRequest{
+		Device: device, Epoch: epoch, AfterCommit: after, ThroughCommit: through, Limit: limit,
+	})
 }
 
 func (s *Service) event(w http.ResponseWriter, r *http.Request) {
@@ -135,11 +206,16 @@ func (s *Service) event(w http.ResponseWriter, r *http.Request) {
 	}
 	key := identity.Key{Device: fromPath(r), Epoch: epoch, Sequence: sequence}
 	event, err := s.Primary.EventByKey(r.Context(), key)
-	if err != nil {
+	if err == nil {
+		writeJSON(w, http.StatusOK, event)
+		return
+	}
+	if !isPrimaryOutage(err) {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, event)
+	s.Logger.Warn("primary event read unavailable; checking cutover boundary", "key", key.EventID(), "error", err)
+	s.degradedEvent(w, r, r.Context(), key, err)
 }
 
 func (s *Service) receipt(w http.ResponseWriter, r *http.Request) {

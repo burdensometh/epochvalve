@@ -118,6 +118,24 @@ func (s *Service) Approve(ctx context.Context, id string) (Change, error) {
 		if !result.Complete() {
 			return Change{}, &CoverageError{Result: result}
 		}
+		// Persist the confirmed boundary in the independent target before the
+		// primary routing revision flips. The certificate is idempotent by
+		// change id and lets readers serve the verified prefix if the primary
+		// becomes unavailable after the cutover. The resulting revision is
+		// deterministic: resolve advances state.Revision (== ExpectedRevision)
+		// by one.
+		if err := s.target.RecordCutoverBoundary(ctx, ledger.CutoverBoundary{
+			ChangeID:       change.ID,
+			RouteRevision:  change.ExpectedRevision + 1,
+			Destination:    Target,
+			Fence:          change.Fence,
+			CheckedThrough: result.CheckedThrough,
+			MatchedCommits: result.Matched,
+			MissingCommits: result.Missing,
+			WrongIdentity:  result.WrongIdentity,
+		}); err != nil {
+			return Change{}, fmt.Errorf("record confirmed cutover boundary: %w", err)
+		}
 	}
 	// Receipt verification does not hold the primary routing lock. Accepted
 	// receipts are immutable in the normal projection protocol.

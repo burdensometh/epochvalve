@@ -30,15 +30,18 @@ type Service struct {
 }
 
 type metrics struct {
-	requests      atomic.Uint64
-	badInput      atomic.Uint64
-	conflicts     atomic.Uint64
-	serviceErrors atomic.Uint64
-	accepted      atomic.Uint64
-	duplicates    atomic.Uint64
-	legacyReads   atomic.Uint64
-	targetReads   atomic.Uint64
-	fallbackReads atomic.Uint64
+	requests             atomic.Uint64
+	badInput             atomic.Uint64
+	conflicts            atomic.Uint64
+	serviceErrors        atomic.Uint64
+	accepted             atomic.Uint64
+	duplicates           atomic.Uint64
+	legacyReads          atomic.Uint64
+	targetReads          atomic.Uint64
+	fallbackReads        atomic.Uint64
+	degradedHistoryReads atomic.Uint64
+	degradedCurrentReads atomic.Uint64
+	degradedEventReads   atomic.Uint64
 }
 
 func (s *Service) Handler() http.Handler {
@@ -75,6 +78,19 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/transport/commits/{commit}", s.trace)
 	mux.HandleFunc("POST /v1/transport/replay", s.replay)
 	mux.HandleFunc("GET /v1/transport/replay/{id}", s.replayStatus)
+	// Degraded boundary reads and their review evidence. The /v1/degraded
+	// family is the canonical surface; the /v1/routes aliases keep the
+	// boundary evidence next to route state.
+	mux.HandleFunc("GET /v1/degraded/status", s.degradedStatus)
+	mux.HandleFunc("GET /v1/degraded/reads", s.degradedReads)
+	mux.HandleFunc("GET /v1/degraded/boundaries", s.degradedBoundaries)
+	mux.HandleFunc("GET /v1/degraded/journal", s.degradedReads)
+	mux.HandleFunc("GET /v1/routes/degraded", s.degradedStatus)
+	mux.HandleFunc("GET /v1/routes/degraded-reads", s.degradedReads)
+	mux.HandleFunc("GET /v1/routes/boundaries", s.degradedBoundaries)
+	mux.HandleFunc("GET /v1/audit/degraded", s.degradedStatus)
+	mux.HandleFunc("GET /v1/audit/degraded-reads", s.degradedReads)
+	mux.HandleFunc("GET /v1/audit/boundaries", s.degradedBoundaries)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.metrics.requests.Add(1)
 		w.Header().Set("Cache-Control", "no-store")
@@ -117,6 +133,14 @@ func (s *Service) fail(w http.ResponseWriter, r *http.Request, err error) {
 			detail.Coverage = &coverage.Result
 		}
 		s.metrics.conflicts.Add(1)
+	case errors.Is(err, ErrBoundaryUnconfirmed):
+		status = http.StatusConflict
+		detail = problem{Code: "boundary_unconfirmed", Message: err.Error()}
+		s.metrics.conflicts.Add(1)
+	case errors.Is(err, ledger.ErrBoundaryMissing):
+		status = http.StatusServiceUnavailable
+		detail = problem{Code: "degraded_boundary_unavailable", Message: err.Error()}
+		s.metrics.serviceErrors.Add(1)
 	case errors.Is(err, identity.ErrConflict), errors.Is(err, identity.ErrPrecondition),
 		errors.Is(err, control.ErrRoutingPrecondition):
 		status = http.StatusConflict
@@ -188,14 +212,17 @@ func (s *Service) ready(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) statistics(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]uint64{
-		"requests":         s.metrics.requests.Load(),
-		"invalid_requests": s.metrics.badInput.Load(),
-		"conflicts":        s.metrics.conflicts.Load(),
-		"errors":           s.metrics.serviceErrors.Load(),
-		"accepted":         s.metrics.accepted.Load(),
-		"duplicates":       s.metrics.duplicates.Load(),
-		"legacy_reads":     s.metrics.legacyReads.Load(),
-		"target_reads":     s.metrics.targetReads.Load(),
-		"fallback_reads":   s.metrics.fallbackReads.Load(),
+		"requests":               s.metrics.requests.Load(),
+		"invalid_requests":       s.metrics.badInput.Load(),
+		"conflicts":              s.metrics.conflicts.Load(),
+		"errors":                 s.metrics.serviceErrors.Load(),
+		"accepted":               s.metrics.accepted.Load(),
+		"duplicates":             s.metrics.duplicates.Load(),
+		"legacy_reads":           s.metrics.legacyReads.Load(),
+		"target_reads":           s.metrics.targetReads.Load(),
+		"fallback_reads":         s.metrics.fallbackReads.Load(),
+		"degraded_history_reads": s.metrics.degradedHistoryReads.Load(),
+		"degraded_current_reads": s.metrics.degradedCurrentReads.Load(),
+		"degraded_event_reads":   s.metrics.degradedEventReads.Load(),
 	})
 }
