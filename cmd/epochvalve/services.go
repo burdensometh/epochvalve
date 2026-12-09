@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"epochvalve/internal/audit"
+	"epochvalve/internal/backfill"
 	"epochvalve/internal/control"
 	"epochvalve/internal/delivery"
 	"epochvalve/internal/gateway"
@@ -27,6 +28,7 @@ func serveGateway(ctx context.Context, log *slog.Logger, config settings, primar
 		Primary:  primary, Target: target,
 		Control: control.New(primaryPool, primary, target),
 		Audit:   audit.New(primaryPool, targetPool),
+		Repair:  backfill.New(primaryPool, targetPool),
 		Logger:  log,
 	}
 	server := &http.Server{

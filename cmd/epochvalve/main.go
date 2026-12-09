@@ -12,13 +12,14 @@ import (
 
 const usage = `epochvalve <command>
 
-  init       initialize both databases and the durable RabbitMQ topology
-  gateway    serve HTTP admission, reading, route control and reconciliation
-  publisher  deliver committed outbox references to RabbitMQ
-  consumer   apply references to the independent target database
-  queues     display observable RabbitMQ partition counts
-  ingest     submit standard newline-delimited device events
-  status     show gateway, route and transport state
+  init               initialize both databases and the durable RabbitMQ topology
+  gateway            serve HTTP admission, reading, route control and reconciliation
+  publisher          deliver committed outbox references to RabbitMQ
+  consumer           apply references to the independent target database
+  queues             display observable RabbitMQ partition counts
+  ingest             submit standard newline-delimited device events
+  status             show gateway, route and transport state
+  backfill-legacy    restore missing legacy facts from confirmed target evidence
 `
 
 func main() {
@@ -47,6 +48,8 @@ func run(ctx context.Context, log *slog.Logger, command string, args []string) e
 		return runStatus(ctx, args, os.Stdout)
 	case "queues":
 		return runQueues(ctx, args, os.Stdout)
+	case "backfill-legacy":
+		return runBackfill(ctx, log, args)
 	case "init", "gateway", "publisher", "consumer":
 	default:
 		return fmt.Errorf("unknown command %q", command)

@@ -49,7 +49,35 @@ The route request freezes a primary commit boundary. Approval to target checks c
 | Export accepted evidence | GET `/v1/export` with after, through and optional tenant |
 | Plan or apply a bounded outbox replay | POST `/v1/transport/replay` with id, after, through, reason and apply |
 | Read the replay journal | GET `/v1/transport/replay/{id}` |
+| Backfill missing legacy facts from confirmed target evidence | POST `/v1/repair/legacy-backfill` with id, after, through, optional tenant/source, reason and apply |
+| Read a backfill confirmation journal | GET `/v1/repair/legacy-backfill/{id}` |
 
 Supply `Content-Type: application/json` with JSON requests. Files under `fixtures/` show both boot registrations and original frames. `epochvalve ingest` accepts NDJSON frames on stdin and emits the resulting receipts. `epochvalve queues` reports real per-partition broker state. The NDJSON export has a window record, event records and a terminal complete record. A failed or interrupted export may end with an incomplete record or no terminal record. Compare the commit window and preserve the terminal record when retaining evidence.
 
 The range reconciler computes content fingerprints from both physical layouts and checks the target receipt key. With concurrent writes, each scan page uses one primary snapshot and one later independent target snapshot. Keep the returned through value when continuing a scan. Physical events projected while the page is being read may appear as either outstanding or materialized depending on the target snapshot. Counts and frontier samples can guide investigation. The range reconciler gives per-event evidence.
+
+## Restoring a lost legacy fact from target evidence
+
+Before a rollback drill the legacy layout may be found missing an event that was already accepted and confirmed: the target `projected_frames` row and the matching `projection_receipts` row still prove it. `epochvalve backfill-legacy` repairs exactly those genuinely missing old-library records for one selected commit scope, without changing the normal write path.
+
+```sh
+# Plan only: classify every confirmed target event in (after, through].
+/tmp/epochvalve backfill-legacy --after 0 --through 11 --plan
+
+# Apply the repair (default). --id defaults to a deterministic scope id, so
+# repeating the same scope reuses the same confirmation journal.
+/tmp/epochvalve backfill-legacy --id drill-s05 --after 0 --through 11 \
+  --reason "restore confirmed legacy facts before rollback drill"
+```
+
+Flags: `--after` (exclusive, default 0), `--through` (inclusive; 0 resolves to the current primary watermark), `--tenant`/`--source` (optional paired device filter), `--id` (request id, pattern `[a-z0-9][a-z0-9.-]{0,63}`), `--reason` (required for apply), `--plan` (report without writes), `--fail-on-conflict` (exit 3 when the scope contains conflicts). The window is at most 4096 commits; page larger ranges by continuing with the returned boundary.
+
+Semantics:
+
+- The repair universe is the intersection of target events and target receipts inside the scope (the confirmed evidence). Each candidate is matched to the legacy library by the stable identity `(tenant, source, epoch, sequence)` / derived `event_id`, and by the original `commit_no`.
+- A missing legacy fact is restored in one transaction per event with its original commit number, content digest, route revision and `accepted_at`: the `admissions` authority row, the denormalized `legacy_frames` row, and a conditional `accepted_heads` upsert that never regresses a newer head. The acceptance clock is not advanced, the outbox is not re-staged, and the target database is only read.
+- If the old library already holds the same event identity but different content (or the commit/event is occupied by another identity), the run reports a `conflict` with both fingerprints and the existing commit, and leaves the original row untouched. Conflicts do not block the other missing records.
+- The collector keeps writing during the run: planning uses one target snapshot and one later primary snapshot, apply re-checks each row inside its own transaction, and a scope-scoped advisory lock serializes competing repairs without touching the admission clock lock.
+- Every applied run appends to `backfill_requests` / `backfill_items` (migration `005-legacy-backfill`, applied by `epochvalve init`). Item rows are keyed by `(request_id, commit_no)` and inserted with `ON CONFLICT DO NOTHING`; re-running the same scope restores nothing twice and never updates or deletes the original confirmations. A new request id over the same scope performs data-level idempotent checks and records a fresh execution journal.
+
+The same operation is available over HTTP with the replay-style contract: `POST /v1/repair/legacy-backfill` with `{"id","after","through","tenant","source","reason","apply"}` (plan when `apply` is false, `202` when applied) and `GET /v1/repair/legacy-backfill/{id}` for the journal.

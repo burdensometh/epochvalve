@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"epochvalve/internal/audit"
+	"epochvalve/internal/backfill"
 	"epochvalve/internal/control"
 	"epochvalve/internal/identity"
 	"epochvalve/internal/ledger"
@@ -25,6 +26,7 @@ type Service struct {
 	Target   *ledger.Target
 	Control  *control.Service
 	Audit    *audit.Service
+	Repair   *backfill.Service
 	Logger   *slog.Logger
 	metrics  metrics
 }
@@ -75,6 +77,8 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/transport/commits/{commit}", s.trace)
 	mux.HandleFunc("POST /v1/transport/replay", s.replay)
 	mux.HandleFunc("GET /v1/transport/replay/{id}", s.replayStatus)
+	mux.HandleFunc("POST /v1/repair/legacy-backfill", s.backfillLegacy)
+	mux.HandleFunc("GET /v1/repair/legacy-backfill/{id}", s.backfillStatus)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.metrics.requests.Add(1)
 		w.Header().Set("Cache-Control", "no-store")
